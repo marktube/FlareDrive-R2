@@ -28,6 +28,7 @@ import { applyObjectSecurityHeaders, formatContentRange, pickContentType } from 
 import { deleteUnreferencedThumbnails } from "@/utils/thumbnails";
 import { deleteSharesForKeys } from "@/utils/shares";
 import { encodeKeyForUrl } from "@/utils/signing";
+import { isAppleJunkKey } from "@/utils/apple-junk";
 
 const DAV_BASE = "/dav/";
 const ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND";
@@ -250,6 +251,11 @@ async function putFile(context, bucket, user: UserInfo, path: string, wantDir: b
   if (!path || wantDir) return text(405, "不能对目录执行 PUT", { Allow: ALLOW });
   if (!userCanWrite(user, context.env, path)) return text(403, "没有写入权限");
 
+  // 苹果垃圾文件：Finder 在每个打开过的目录下写 .DS_Store（存视图设置），
+  // 还会带 ._*(AppleDouble) 等元数据文件。拦在落盘之前，目录里就不会
+  // 攒垃圾；Finder 对 .DS_Store 写失败是静默的，不会弹错。
+  if (isAppleJunkKey(path)) return text(403, "不允许写入 macOS 系统文件（如 .DS_Store）");
+
   const dir = await bucket.list({ prefix: path + "/", limit: 1 });
   if (dir.objects.length > 0) return text(405, "同名目录已存在");
 
@@ -361,6 +367,9 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   const to = dest.path;
   if (to === path) return text(403, "源和目标相同");
 
+  // 目标是苹果垃圾文件名时拒绝：不让 .DS_Store 之类的东西借 COPY/MOVE 落到新位置。
+  if (isAppleJunkKey(to)) return text(403, "目标文件名不允许（如 .DS_Store）");
+
   const src = await resolve(bucket, path, wantDir);
   if (src.kind === "none") return text(404, "Not found");
   const isDir = src.kind === "dir";
@@ -453,6 +462,9 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
       const stagePrefix = dstPrefix + staging + "/";
       // 阶段一：暂存全部源文件（源和目标都原封不动）
       for (const key of keys) {
+        // 苹果垃圾文件不进新目录（元数据，不是内容）；MOVE 时它们仍随源
+        // 一起删掉（下面的 deleteKeys 用的是完整 keys），等于顺手清理。
+        if (isAppleJunkKey(key)) continue;
         const stagedKey = stagePrefix + key.slice(srcPrefix.length);
         if (!(await copyObject(bucket, key, stagedKey))) {
           return await abort("复制失败，源和目标均未改动");
