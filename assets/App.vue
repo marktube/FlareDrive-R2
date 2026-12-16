@@ -1772,6 +1772,11 @@ export default {
       }
 
       this.changePasswordLoading = true;
+      // X-0b43e4f042：出发前记下会话代次和凭据。请求飞行期间登出/
+      // 切换了用户，响应回来直接丢弃——不能把成功提示和自动登出
+      // 定时器安到新会话头上（快照必须在 await 之前拍）。
+      const epochAtChange = this.sessionEpoch;
+      const credAtChange = localStorage.getItem('authCredentials');
 
       try {
         const username = this.currentUser && this.currentUser.username;
@@ -1788,14 +1793,14 @@ export default {
         });
 
         const data = await response.json();
+        if (this.sessionEpoch !== epochAtChange ||
+            localStorage.getItem('authCredentials') !== credAtChange) return;
 
         if (data.success) {
           this.changePasswordSuccess = data.message || '密码修改成功，请重新登录';
           // 密码已变更，旧的登录态不再有效，2秒后自动退出登录，要求用新密码重新登录。
-          // X-0b43e4f042：记下当时的会话代次和凭据——期间手动登出又换了
-          // 别人登录时，定时器不能把新会话踢掉。
-          const epochAtChange = this.sessionEpoch;
-          const credAtChange = localStorage.getItem('authCredentials');
+          // 定时器触发时再核对一次：2 秒内手动登出又换了别人登录，
+          // 不能把新会话踢掉。
           setTimeout(() => {
             if (this.sessionEpoch === epochAtChange &&
                 localStorage.getItem('authCredentials') === credAtChange) {
@@ -1806,7 +1811,9 @@ export default {
           this.changePasswordError = data.message || '密码修改失败';
         }
       } catch (error) {
-        this.changePasswordError = '密码修改失败，请重试';
+        if (this.sessionEpoch === epochAtChange) {
+          this.changePasswordError = '密码修改失败，请重试';
+        }
         console.error('修改密码错误:', error);
       } finally {
         this.changePasswordLoading = false;

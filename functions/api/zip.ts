@@ -10,7 +10,7 @@
 
 import { getBucket } from "@/utils/bucket";
 import { getRequestUser, userCanRead, isInternalPath, isSafeKey, FOLDER_MARKER } from "@/utils/auth";
-import { verifyToken } from "@/utils/signing";
+import { verifyDirectoryToken } from "@/utils/signing";
 import { createZipStream } from "@/utils/zip";
 
 const DEFAULT_MAX_FILES = 100;
@@ -43,10 +43,11 @@ async function handleZip(context) {
   const bucket = getBucket(context);
   if (!bucket) return new Response("存储桶未配置", { status: 500 });
 
-  // 认证：目录令牌（文件列表签发的）或登录后的读权限；GUEST 目录匿名可读。
+  // 认证：目录令牌（文件列表签发的 p 前缀令牌；逐文件令牌不认，
+  // 见 verifyDirectoryToken）或登录后的读权限；GUEST 目录匿名可读。
   let allowed = false;
   const token = url.searchParams.get("token") || "";
-  if (token && prefix && (await verifyToken(context.env, bucket, token, prefix))) {
+  if (token && prefix && (await verifyDirectoryToken(context.env, bucket, token, prefix))) {
     allowed = true;
   }
   if (!allowed) {

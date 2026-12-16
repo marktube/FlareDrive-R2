@@ -97,11 +97,11 @@ export async function signToken(env, bucket, payload: TokenPayload): Promise<str
   return body + "." + b64urlEncode(new Uint8Array(sig));
 }
 
-// 校验令牌是否有效、未过期，并且覆盖 path。
-export async function verifyToken(env, bucket, token: string, path: string): Promise<boolean> {
-  if (!token || token.length > 4096) return false;
+// 解析并验签令牌，返回 payload；无效/过期返回 null。
+async function parseVerifiedToken(env, bucket, token: string): Promise<TokenPayload | null> {
+  if (!token || token.length > 4096) return null;
   const dot = token.indexOf(".");
-  if (dot <= 0 || dot !== token.lastIndexOf(".")) return false;
+  if (dot <= 0 || dot !== token.lastIndexOf(".")) return null;
   const body = token.slice(0, dot);
 
   let sig: Uint8Array;
@@ -110,15 +110,22 @@ export async function verifyToken(env, bucket, token: string, path: string): Pro
     sig = b64urlDecode(token.slice(dot + 1));
     payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
   } catch {
-    return false;
+    return null;
   }
 
   const key = await getSigningKey(env, bucket);
   // crypto.subtle.verify 内部是定长比较
   const ok = await crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(body));
-  if (!ok) return false;
+  if (!ok) return null;
 
-  if (typeof payload?.e !== "number" || payload.e < Math.floor(Date.now() / 1000)) return false;
+  if (typeof payload?.e !== "number" || payload.e < Math.floor(Date.now() / 1000)) return null;
+  return payload;
+}
+
+// 校验令牌是否有效、未过期，并且覆盖 path。
+export async function verifyToken(env, bucket, token: string, path: string): Promise<boolean> {
+  const payload = await parseVerifiedToken(env, bucket, token);
+  if (!payload) return false;
   // V8/L1：路径必须安全（拒绝 ".." 等），目录前缀按目录边界匹配。
   // 没有末尾 "/" 的前缀要补上，否则 "openclaw" 会误匹配到 "openclaw2/..."。
   if (!isSafeKey(path)) return false;
@@ -129,6 +136,22 @@ export async function verifyToken(env, bucket, token: string, path: string): Pro
       const dirPrefix = prefix.endsWith("/") ? prefix : prefix + "/";
       if (path.startsWith(dirPrefix)) return true;
     }
+  }
+  return false;
+}
+
+// 目录级令牌校验（ZIP 打包下载用）：只认 p 前缀覆盖该目录的令牌，
+// 不认逐文件令牌（f）。否则 key 恰好等于目录前缀（如 "dir/"）的
+// 逐文件令牌会被 f === path 误判为目录授权，整目录 ZIP 就漏出去了。
+export async function verifyDirectoryToken(env, bucket, token: string, prefix: string): Promise<boolean> {
+  if (!prefix || !isSafeKey(prefix)) return false;
+  const payload = await parseVerifiedToken(env, bucket, token);
+  if (!payload || !Array.isArray(payload.p)) return false;
+  const dirPrefix = prefix.endsWith("/") ? prefix : prefix + "/";
+  for (const p of payload.p) {
+    if (typeof p !== "string" || !p) continue;
+    const scope = p.endsWith("/") ? p : p + "/";
+    if (dirPrefix.startsWith(scope)) return true;
   }
   return false;
 }

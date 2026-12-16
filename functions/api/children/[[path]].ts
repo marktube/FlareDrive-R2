@@ -104,6 +104,10 @@ export async function onRequestGet(context) {
       const fileExpires = fileTokenExpiry();
       await Promise.all(
         value.map(async (file) => {
+          // key 以 "/" 结尾的对象（如恰好叫 "dir/"）不发逐文件令牌：
+          // f 等于目录前缀的令牌会被误当目录授权（ZIP 侧也已只认
+          // p 前缀令牌，这里再堵一层）。
+          if (file.key.endsWith("/")) return;
           file.fileToken = await signToken(env, bucket, { e: fileExpires, f: file.key });
         }),
       );
