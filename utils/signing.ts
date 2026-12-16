@@ -9,7 +9,8 @@
 //
 // 密钥来源：环境变量 SIGNING_SECRET；没有配置时自动生成一个随机密钥保存在
 // R2 的 _$flaredrive$/signing-secret（该路径任何接口都读不到）。
-// 更换/删除密钥会让所有已签发的链接立即失效。
+// 更换/删除密钥会让所有已签发的链接失效（R2 密钥在 isolate 内缓存
+// BUCKET_KEY_TTL_MS，轮换后最迟一个 TTL 内在所有 isolate 生效）。
 
 import { INTERNAL_PREFIX, isSafeKey } from "./auth";
 
@@ -23,8 +24,12 @@ export interface TokenPayload {
 
 // 按"密钥来源"缓存已导入的 CryptoKey：环境变量按值缓存；
 // R2 里的密钥按存储桶对象缓存（多存储桶部署时每个桶各有自己的密钥）。
+// F-43e3077e57：R2 密钥缓存必须带 TTL——此前无过期时间，运维更换/删除
+// R2 里的密钥后，热 isolate 仍用旧密钥验签，轮换形同虚设。60 秒足够
+// 摊薄每次请求读 R2 的开销，又能让轮换在一个 TTL 内全面生效。
+const BUCKET_KEY_TTL_MS = 60_000;
 let envKeyCache: { secret: string; key: CryptoKey } | null = null;
-const bucketKeyCache = new WeakMap<object, CryptoKey>();
+const bucketKeyCache = new WeakMap<object, { key: CryptoKey; at: number }>();
 
 function b64urlEncode(bytes: Uint8Array): string {
   let bin = "";
@@ -58,7 +63,7 @@ async function getSigningKey(env, bucket): Promise<CryptoKey> {
   }
 
   const cached = bucketKeyCache.get(bucket);
-  if (cached) return cached;
+  if (cached && Date.now() - cached.at < BUCKET_KEY_TTL_MS) return cached.key;
 
   let secret: string | null = null;
   const existing = await bucket.get(SECRET_KEY_PATH);
@@ -81,7 +86,7 @@ async function getSigningKey(env, bucket): Promise<CryptoKey> {
   }
 
   const key = await importKey(secret);
-  bucketKeyCache.set(bucket, key);
+  bucketKeyCache.set(bucket, { key, at: Date.now() });
   return key;
 }
 
@@ -132,6 +137,15 @@ export async function verifyToken(env, bucket, token: string, path: string): Pro
 // 这样同一时间段内签出的 URL 完全相同，浏览器缓存（尤其是缩略图）仍然有效。
 export function sessionTokenExpiry(nowMs = Date.now()): number {
   const bucketSec = 12 * 3600;
+  const now = Math.floor(nowMs / 1000);
+  return (Math.floor(now / bucketSec) + 2) * bucketSec;
+}
+
+// F-9c5893e9db：只读用户的逐文件令牌过期时间。对齐到 1 小时整点再加
+// 1 小时（实际有效期 1~2 小时）：同一时间段内 URL 相同、缓存友好，
+// 但转发出去也只能读单个文件一小段时间，不能当长期分享链接用。
+export function fileTokenExpiry(nowMs = Date.now()): number {
+  const bucketSec = 3600;
   const now = Math.floor(nowMs / 1000);
   return (Math.floor(now / bucketSec) + 2) * bucketSec;
 }

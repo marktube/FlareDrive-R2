@@ -6,6 +6,42 @@ import { rawEtagOf } from "@/utils/etag";
 import { pickContentType } from "@/utils/response";
 import {isCrossOriginRequest, crossOriginRejectedResponse} from "@/utils/csrf";
 
+// F-f1e9948135：缩略图是按内容摘要命名的共享对象（_$flaredrive$/
+// thumbnails/<sha1>.png），任何可写用户都能上传。此前通用 PUT/DELETE
+// 不查已有对象，知道摘要（看过缩略图就能算）即可覆盖/删除别人的
+// 缩略图（预览投毒）。现在缩略图只允许"创建"：写入字节的 sha1 必须
+// 等于 key 里的摘要，且用 onlyIf etagDoesNotMatch "*" 保证不覆盖
+// 已有对象；内容相同则幂等成功（重新生成缩略图的流程不受影响）。
+// 删除只走删文件时的引用检查清理（deleteUnreferencedThumbnails），
+// 通用 DELETE / 分片上传 / fixMetadata 对缩略图 key 一律拒绝。
+const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024; // 144x144 PNG 远小于此
+
+async function readBodyCapped(body: ReadableStream<Uint8Array> | null, cap: number): Promise<Uint8Array | null> {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      try { await reader.cancel(); } catch {}
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+
+async function sha1Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-1", bytes);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function unauthorizedResponse() {
   // 不设置 WWW-Authenticate 头：一是避免弹出浏览器原生登录框，
   // 二是避免浏览器缓存 Basic 凭据后被跨站请求利用（见 utils/csrf.ts 的说明）
@@ -178,6 +214,18 @@ export async function onRequestPost(context) {
   if (isCrossOriginRequest(context)) return crossOriginRejectedResponse();
   if (!(await get_auth_status(context))) return unauthorizedResponse();
 
+  // F-f1e9948135：分片上传 / fixMetadata 都能改写已有对象，缩略图 key
+  // 不走这两条路（缩略图只允许普通 PUT 创建，见文件头说明）。
+  try {
+    const [, postPath] = parseBucketPath(context);
+    if (postPath && isThumbnailKey(postPath)) {
+      return new Response("缩略图不允许此操作", { status: 403 });
+    }
+  } catch (e: any) {
+    if (e?.status === 400) return new Response("路径无效", { status: 400 });
+    throw e;
+  }
+
   const url = new URL(context.request.url);
   const searchParams = new URLSearchParams(url.search);
 
@@ -281,6 +329,31 @@ export async function onRequestPut(context) {
     contentType = source.httpMetadata?.contentType || contentType;
   }
 
+  // F-f1e9948135：缩略图只允许创建（见文件头说明）。字节的 sha1 必须
+  // 等于 key 里的摘要；已有对象不覆盖，内容相同视为幂等成功。
+  if (isThumbnailKey(path)) {
+    const bytes = await readBodyCapped(content, THUMBNAIL_MAX_BYTES);
+    if (!bytes) return new Response("缩略图过大", { status: 413 });
+    const digest = path.slice(path.lastIndexOf("/") + 1, -".png".length);
+    if ((await sha1Hex(bytes)) !== digest) {
+      return new Response("缩略图内容与摘要不符", { status: 400 });
+    }
+    const obj = await bucket.put(path, bytes, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      httpMetadata: { contentType: "image/png" },
+    });
+    if (!obj) {
+      // 已存在且内容必然相同（摘要即内容），幂等成功。
+      return new Response(JSON.stringify({ key: path, existed: true }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    const { key, size, uploaded } = obj;
+    return new Response(JSON.stringify({ key, size, uploaded }), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
   const thumbnailHeader = request.headers.get("fd-thumbnail");
   if (thumbnailHeader && /^[0-9a-f]{40}$/.test(thumbnailHeader))
     customMetadata.thumbnail = thumbnailHeader;
@@ -338,6 +411,12 @@ export async function onRequestDelete(context) {
     throw e;
   }
   if (!bucket) return notFound();
+
+  // F-f1e9948135：缩略图不能用通用 DELETE 删（会被用来删别人的预览）；
+  // 只在删文件时经引用检查清理（deleteUnreferencedThumbnails）。
+  if (isThumbnailKey(path)) {
+    return new Response("缩略图不允许直接删除", { status: 403 });
+  }
 
   // N1：先读原文件的缩略图摘要（删完就读不到了）。删缩略图是尽力而为：
   // 摘要被其他文件（重命名/复制/重复上传）共享时不删，清理失败也不

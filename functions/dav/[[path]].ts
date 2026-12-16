@@ -20,6 +20,7 @@ import {
   userCanTraverse,
   isSafeKey,
   isInternalPath,
+  INTERNAL_PREFIX,
   FOLDER_MARKER,
   UserInfo,
 } from "@/utils/auth";
@@ -415,11 +416,15 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     oldDstKeys = [to];
   }
 
-  // H3/M5：两阶段复制。阶段一先把全部内容写到目标下的临时目录（源和原目标
+  // H3/M5：两阶段复制。阶段一先把全部内容写到暂存区（源和原目标
   // 都原封不动）；阶段二逐个提交到最终位置，提交完再删暂存副本；全部成功后
   // 才删源（MOVE）并清理旧目标里多余的文件。任何一步失败都保留源；
   // 目标在暂存阶段失败时完全不受影响。
-  const staging = ".flaredrive-staging-" + crypto.randomUUID();
+  // F-6373d0c791：暂存区必须放在内部前缀 _$flaredrive$/staging/ 下，
+  // 不能放在目标目录里——此前暂存副本在目标树下，对目标有读权限但对源
+  // 无权的用户能在提交前（或清理失败后）直接读到源文件内容。内部前缀
+  // 任何账户都列不出、读不到（userCanRead/userCanTraverse 直接拒绝）。
+  const stagePrefix = INTERNAL_PREFIX + "staging/" + crypto.randomUUID() + "/";
   const staged: string[] = []; // 已写入暂存区、尚未提交的 key
   const committed: string[] = []; // 已提交到最终位置的 key
   let committedAll = false; // 全部提交完成之后，失败也不再回滚已提交的文件
@@ -439,9 +444,10 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   try {
     if (!isDir) {
       if (dstExisted) {
-        // 覆盖单个文件：先写到临时 key 再提交（R2 的 PUT 本身是原子的，
-        // 提交失败时旧文件仍在）。
-        const tmp = to + ".flaredrive-tmp-" + crypto.randomUUID();
+        // 覆盖单个文件：先写到内部暂存区的临时 key 再提交（R2 的 PUT
+        // 本身是原子的，提交失败时旧文件仍在；临时 key 同样不能放在
+        // 目标目录下，理由见 F-6373d0c791）。
+        const tmp = stagePrefix + "tmp";
         if (!(await copyObject(bucket, path, tmp))) return await abort("复制失败，目标未改动");
         staged.push(tmp);
         if (!(await copyObject(bucket, tmp, to))) return await abort("复制失败，目标未改动");
@@ -459,7 +465,6 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
       const listed = await listAllKeys(bucket, srcPrefix);
       if (listed.truncated) return await abort("源目录过大，无法完整复制，请分批操作");
       const keys = listed.keys;
-      const stagePrefix = dstPrefix + staging + "/";
       // 阶段一：暂存全部源文件（源和目标都原封不动）
       for (const key of keys) {
         // 苹果垃圾文件不进新目录（元数据，不是内容）；MOVE 时它们仍随源

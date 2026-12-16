@@ -8,7 +8,7 @@ import {
   INTERNAL_PREFIX,
   FOLDER_MARKER,
 } from "@/utils/auth";
-import { signToken, sessionTokenExpiry } from "@/utils/signing";
+import { signToken, sessionTokenExpiry, fileTokenExpiry } from "@/utils/signing";
 import { thumbnailKeyForDigest } from "@/utils/thumbnails";
 
 const MAX_PAGES = 20; // 每页最多 1000 个对象
@@ -95,9 +95,24 @@ export async function onRequestGet(context) {
       }),
     );
 
-    // 应用内读取 /raw/ 用的签名令牌：只覆盖当前目录（登录且有读权限时）。
+    // F-9c5893e9db：只读用户不发目录级令牌。目录令牌是 12~24 小时的
+    // bearer 凭证、还能下整个目录的 ZIP，只读用户转发出去就等于绕过
+    // "只读用户不能建分享链接"的限制（/api/sign 与分享接口都拦只读）。
+    // 改为逐文件令牌（f = 精确 key，1~2 小时过期）：预览/下载照常，
+    // 转发也只能读单个文件一小段时间，且 ZIP 接口不认逐文件令牌。
+    if (user?.isReadOnly) {
+      const fileExpires = fileTokenExpiry();
+      await Promise.all(
+        value.map(async (file) => {
+          file.fileToken = await signToken(env, bucket, { e: fileExpires, f: file.key });
+        }),
+      );
+    }
+
+    // 应用内读取 /raw/ 用的签名令牌：只覆盖当前目录（登录、非只读且
+    // 有读权限时；可写用户本来就能建分享链接，目录令牌不构成越权）。
     const scopes = [];
-    if (user && userCanRead(user, env, prefix)) scopes.push(prefix);
+    if (user && !user.isReadOnly && userCanRead(user, env, prefix)) scopes.push(prefix);
     const rawToken = await signToken(env, bucket, { e: expires, p: scopes });
 
     return json({

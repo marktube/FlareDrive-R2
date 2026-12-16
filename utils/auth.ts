@@ -282,7 +282,9 @@ export function userCanWrite(user: UserInfo | null, env, path: string): boolean 
     if (!user || user.isReadOnly) return false;
     if (!isSafeKey(path)) return false;
     if (isInternalPath(path)) {
-        // 缩略图：任何可写用户都能上传，但文件名必须是 "<sha1>.png"
+        // 缩略图：任何可写用户都能上传，但文件名必须是 "<sha1>.png"，
+        // 且只允许创建、不允许覆盖/删除（F-f1e9948135，items 接口强制：
+        // 校验内容 sha1 与摘要一致 + onlyIf 不覆盖已有对象）。
         return isThumbnailKey(path);
     }
     if (matchPrefixes(user.permissions, path)) return true;
