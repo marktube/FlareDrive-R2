@@ -7,9 +7,11 @@
     <script src="https://cdn.jsdelivr.net/npm/vue@3.2.37/dist/vue.global.min.js" integrity="sha384-Df1xTJ3vtpvClSo05F2OSQ0jYBGb9/IR1kcZ4R7zuzr3GNrsu7DVf5AMKxim9CuB" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/axios@0.27.2/dist/axios.min.js" integrity="sha384-vmbbJNC6Li6w5GzrydJ5cd4ttMcLJ/Nl5xgp5saZ5QV8fp7zdsrFDcCasGqOFlaC" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/vue3-sfc-loader@0.9.5/dist/vue3-sfc-loader.min.js" integrity="sha384-sm0K7hTb0FAFlXbxgukZ7QldrlFIFbHc889JQ3bzkKLLFa07xXwSuvwrxrXLNyfT" crossorigin="anonymous"></script>
-    <!-- 字体 CSS 没有 integrity：static.zeoseven.com 在当前构建环境不可达，无法计算哈希；如需锁定，改用本地字体或从可达网络取哈希后补上。X-d2cf25adb9：_headers 已收紧 img-src 堵住 CSS background 外发令牌的通道；彻底修复仍需把 result.css 本地化或加 SRI（见 _headers 说明） -->
+    <!-- 字体 CSS 已本地化（assets/font.css，源自 fontsapi.zeoseven.com/243/main/result.css，woff2 子集仍由 ZeoSeven CDN 提供）。
+         旧引用 static.zeoseven.com/zsft/... 的域名已无 DNS 记录，字体此前实际加载失败、一直回退系统字体。
+         本地化同时关闭审计 X-d2cf25adb9（F10a）：第三方样式表无法再注入属性选择器试探预览 URL 里的目录令牌。 -->
     <!-- 字体 CSS 改为非阻塞加载：页面先用系统字体渲染，字体到了再换，避免首屏被字体请求拖住 -->
-    <link rel='stylesheet' href='https://static.zeoseven.com/zsft/243/main/result.css' media='print' onload="this.media='all'" />
+    <link rel='stylesheet' href='/assets/font.css' media='print' onload="this.media='all'" />
     <link rel="prefetch" href="/assets/main.mjs" />
     <link rel="stylesheet" href="/assets/main.css" />
     <link rel="manifest" href="/assets/manifest.json" />
