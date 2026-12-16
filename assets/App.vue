@@ -905,6 +905,16 @@ export default {
     centerProgress: { visible: false, text: '', fileName: '' },
     // /raw/ 读取用的签名令牌：由文件列表接口随目录内容一起下发
     rawTokens: [],
+    // F-9c5893e9db：只读用户没有目录令牌，列表接口改为逐文件下发
+    // fileToken，这里按 key 登记，rawUrl 优先用它。
+    fileTokens: {},
+    // 会话代次：登出/切换用户/换账号登录时递增。异步请求出发时记下
+    // 代次，回来时对不上就丢弃结果，防止旧会话的响应（列表、搜索、
+    // 分享列表等）写回新会话（审计 F-c29b3ab796 等一簇）。
+    sessionEpoch: 0,
+    fetchSeq: 0, // fetchFiles 序号：导航/刷新竞态时只应用最后一次
+    loginAttempt: 0, // 登录尝试序号：关弹窗/新尝试使旧响应失效
+    shareGen: 0, // 分享链接生成序号：选项变化后旧响应不得覆盖新链接
     // 多选功能相关
     selectedFiles: [], // 选中的文件列表
     isMultiSelectMode: false, // 是否处于多选模式
@@ -1093,13 +1103,25 @@ export default {
       }
     },
 
-    // 记录文件列表接口下发的签名令牌
-    registerRawToken(data) {
-      if (!data || !data.rawToken) return;
-      if (typeof data.rawTokenPrefix === 'string') {
+    // 记录文件列表接口下发的签名令牌。epoch 是请求出发时的会话代次：
+    // 期间登出/切换过用户，旧响应带回的令牌一律不登记。
+    registerRawToken(data, epoch) {
+      if (!data) return;
+      if (epoch !== undefined && epoch !== this.sessionEpoch) return;
+      if (data.rawToken && typeof data.rawTokenPrefix === 'string') {
         const rest = this.rawTokens.filter(t => t.prefix !== data.rawTokenPrefix).slice(-500);
         rest.push({ prefix: data.rawTokenPrefix, token: data.rawToken });
         this.rawTokens = rest;
+      }
+      // 只读用户的逐文件令牌（F-9c5893e9db）
+      if (Array.isArray(data.value)) {
+        for (const f of data.value) {
+          if (f && f.key && f.fileToken) this.fileTokens[f.key] = f.fileToken;
+        }
+        const keys = Object.keys(this.fileTokens);
+        if (keys.length > 2000) {
+          for (const k of keys.slice(0, keys.length - 2000)) delete this.fileTokens[k];
+        }
       }
     },
 
@@ -1107,6 +1129,8 @@ export default {
     // GUEST 目录下的文件不需要令牌；其他文件带上所在目录的签名令牌。
     rawUrl(key) {
       const base = '/raw/' + key.split('/').map(encodeURIComponent).join('/');
+      // 逐文件令牌范围最小，优先用（只读用户只有这种）
+      if (this.fileTokens[key]) return `${base}?token=${this.fileTokens[key]}`;
       let best = null;
       for (const t of this.rawTokens) {
         if (key.startsWith(t.prefix) && (!best || t.prefix.length > best.prefix.length)) best = t;
@@ -1190,6 +1214,11 @@ export default {
     // 同文件分享，避免管理页堆积孤儿记录。
     async generateShareLink() {
       const dialog = this.shareDialog;
+      // X-f385d830ec：每次生成一个序号，选项变化触发的新生成使旧响应
+      // 失效——否则延迟到达的无密码链接会覆盖已生成的带密码链接，
+      // 用户复制走的却不是对话框里显示的那条。
+      const gen = ++this.shareGen;
+      const epoch = this.sessionEpoch;
       dialog.loading = true;
       dialog.error = '';
       dialog.url = '';
@@ -1211,6 +1240,7 @@ export default {
           body: JSON.stringify(body)
         });
         const data = await response.json().catch(() => ({}));
+        if (gen !== this.shareGen || epoch !== this.sessionEpoch) return;
         if (!response.ok || !data.url) throw new Error(data.error || `生成链接失败（HTTP ${response.status}）`);
 
         dialog.shareId = data.id;
@@ -1220,10 +1250,12 @@ export default {
           ? new Date(data.expiresAt * 1000).toLocaleString('zh-CN')
           : '长期有效';
       } catch (error) {
-        dialog.error = error.message || '生成链接失败';
-        this.showCustomToast('生成分享链接失败: ' + dialog.error, 'error');
+        if (gen === this.shareGen && epoch === this.sessionEpoch) {
+          dialog.error = error.message || '生成链接失败';
+          this.showCustomToast('生成分享链接失败: ' + dialog.error, 'error');
+        }
       } finally {
-        dialog.loading = false;
+        if (gen === this.shareGen) dialog.loading = false;
       }
     },
 
@@ -1260,18 +1292,22 @@ export default {
       this.showSharesDialog = true;
       this.sharesLoading = true;
       this.sharesError = '';
+      // X-1d913ab2c8：记下会话代次，登出/切换后延迟到达的旧分享
+      // 列表不得写回（里面是上一个用户的活分享链接）。
+      const epoch = this.sessionEpoch;
       try {
         const headers = {};
         const savedCredentials = localStorage.getItem('authCredentials');
         if (savedCredentials) headers['Authorization'] = `Basic ${savedCredentials}`;
         const response = await fetch('/api/shares', { headers });
         const data = await response.json().catch(() => ({}));
+        if (epoch !== this.sessionEpoch) return;
         if (!response.ok) throw new Error(data.error || `加载失败（HTTP ${response.status}）`);
         this.sharesList = data.shares || [];
       } catch (error) {
-        this.sharesError = error.message || '加载失败';
+        if (epoch === this.sessionEpoch) this.sharesError = error.message || '加载失败';
       } finally {
-        this.sharesLoading = false;
+        if (epoch === this.sessionEpoch) this.sharesLoading = false;
       }
     },
 
@@ -1568,6 +1604,11 @@ export default {
     // M6：按 marker 循环拉完所有页（每页最多 2 万个对象）；超过 10 页
     // （20 万个对象）时停止并提示截断，不再静默显示不完整列表。
     async fetchFiles() {
+      // F-c29b3ab796：记下会话代次和本次序号。登出/切换用户/导航后
+      // 延迟到达的旧响应一律丢弃，不把私有文件名和目录令牌写回界面。
+      const epoch = this.sessionEpoch;
+      const seq = ++this.fetchSeq;
+      const stale = () => epoch !== this.sessionEpoch || seq !== this.fetchSeq;
       this.files = [];
       this.folders = [];
       this.loading = true;
@@ -1592,6 +1633,7 @@ export default {
           if (marker) url.searchParams.set('marker', marker);
           const res = await fetch(url, { headers });
           const data = await res.json();
+          if (stale()) return;
           if (data.needLogin) {
             // N9：带了凭据还被当成访客，说明存着的凭据已经失效（改了密码/
             // 删了账户）——不清掉的话每次导航都按失败记一次数，5 次后 IP
@@ -1603,7 +1645,10 @@ export default {
             // 否则一个 ?p=<无权目录> 的链接会把正常用户登出，被封时
             // 凭据也会被误删；飞行中的旧请求也不会清掉刚换上的新凭据。
             if (data.badCredentials && savedCredentials && localStorage.getItem('authCredentials') === savedCredentials) {
-              localStorage.removeItem('authCredentials');
+              // X-dde06687fc：凭据确认失效时完整结束会话——此前只删
+              // authCredentials，currentUser 档案和 axios 头里的失效
+              // 凭据都留着。clearSession 一并清掉并递增代次。
+              this.clearSession();
             }
             this.needLogin = true;
             this.isLoggedIn = false;
@@ -1612,7 +1657,7 @@ export default {
             return;
           }
           this.needLogin = false;
-          this.registerRawToken(data);
+          this.registerRawToken(data, epoch);
           allFiles.push(...(data.value || []));
           for (const f of (data.folders || [])) folderSet.add(f);
           this.isGuest = data.isGuest || false;
@@ -1621,6 +1666,7 @@ export default {
           if (!data.marker) { marker = null; break; }
           marker = data.marker;
         }
+        if (stale()) return;
         if (marker) this.listTruncated = true;
         this.files = allFiles;
         this.folders = [...folderSet];
@@ -1635,7 +1681,7 @@ export default {
         this.loading = false;
       } catch (error) {
         console.error('获取文件列表失败:', error);
-        this.loading = false;
+        if (!stale()) this.loading = false;
       }
     },
 
@@ -1670,6 +1716,7 @@ export default {
     // 显示登录模态框
     showLoginModal() {
       this.showModal = true;
+      this.loginLoading = false;
       this.loginError = '';
       this.loginForm.username = '';
       this.loginForm.password = '';
@@ -1677,6 +1724,9 @@ export default {
 
     // 关闭登录模态框
     closeModal() {
+      // X-a47b9f9afb：关弹窗即作废飞行中的登录尝试，否则延迟到达的
+      // 旧登录响应会覆盖后来建立的新会话。
+      this.loginAttempt++;
       this.showModal = false;
       this.loginError = '';
       this.loginLoading = false;
@@ -1741,9 +1791,16 @@ export default {
 
         if (data.success) {
           this.changePasswordSuccess = data.message || '密码修改成功，请重新登录';
-          // 密码已变更，旧的登录态不再有效，2秒后自动退出登录，要求用新密码重新登录
+          // 密码已变更，旧的登录态不再有效，2秒后自动退出登录，要求用新密码重新登录。
+          // X-0b43e4f042：记下当时的会话代次和凭据——期间手动登出又换了
+          // 别人登录时，定时器不能把新会话踢掉。
+          const epochAtChange = this.sessionEpoch;
+          const credAtChange = localStorage.getItem('authCredentials');
           setTimeout(() => {
-            this.logout();
+            if (this.sessionEpoch === epochAtChange &&
+                localStorage.getItem('authCredentials') === credAtChange) {
+              this.logout();
+            }
           }, 2000);
         } else {
           this.changePasswordError = data.message || '密码修改失败';
@@ -1758,6 +1815,9 @@ export default {
 
     // 处理登录
     async handleLogin() {
+      // X-a47b9f9afb：每次尝试一个序号；关弹窗/切换用户/新尝试都会
+      // 使旧序号失效，延迟到达的旧响应直接丢弃，不覆盖新会话。
+      const attempt = ++this.loginAttempt;
       this.loginLoading = true;
       this.loginError = '';
 
@@ -1776,13 +1836,18 @@ export default {
         });
 
         const data = await response.json();
+        if (attempt !== this.loginAttempt) return; // 已取消或被新尝试取代
 
         if (data.success) {
+          // 换账号登录：先清掉上一个账号的全部界面状态（搜索结果、
+          // 令牌、分享列表等），再写入新凭据。
+          this.resetSessionState();
           // 登录成功，设置认证头到全局并保存用户信息
           this.setAuthHeader(credentials, data.user);
           this.currentUser = data.user; // 保存用户信息
           this.isLoggedIn = true;
           this.isGuest = false;
+          this.loginLoading = false;
           this.closeModal();
 
           // 登录成功后刷新当前目录，显示用户有权限的内容
@@ -1803,10 +1868,12 @@ export default {
           }
         }
       } catch (error) {
-        this.loginError = '登录失败，请重试';
+        if (attempt === this.loginAttempt) {
+          this.loginError = '登录失败，请重试';
+        }
         console.error('登录错误:', error);
       } finally {
-        this.loginLoading = false;
+        if (attempt === this.loginAttempt) this.loginLoading = false;
       }
     },
 
@@ -1888,24 +1955,71 @@ export default {
       }
     },
 
-    // 切换用户
-    switchUser() {
+    // 清掉一切与上一个账号绑定的界面状态，并递增会话代次使飞行中的
+    // 旧请求响应失效（审计会话残留一簇：F-1573e8d89b、X-c1df9102ec、
+    // F-c29b3ab796 等）。登录成功换账号时也先调它（不清凭据本身）。
+    resetSessionState() {
+      this.sessionEpoch++;
+      this.loginAttempt++;
+      this.shareGen++;
+      this.rawTokens = [];
+      this.fileTokens = {};
+      this.clipboard = null;
+      this.clipboardIsCut = false;
+      this.selectedFiles = [];
+      this.isMultiSelectMode = false;
+      this.showBatchActions = false;
+      this.focusedItem = null;
+      this.search = '';
+      this.searchResults = [];
+      this.isSearching = false;
+      this.searchDepthLimited = false;
+      this.searchTruncated = false;
+      if (this.searchTimeout) { clearTimeout(this.searchTimeout); this.searchTimeout = null; }
+      this.sharesList = [];
+      this.sharesError = '';
+      this.sharesLoading = false;
+      this.showSharesDialog = false;
+      this.showShareDialog = false;
+      this.shareDialog = {
+        key: '', name: '', days: 7, password: '', maxDownloads: '',
+        shareId: '', url: '', expiresText: '', isPublic: false,
+        loading: false, error: ''
+      };
+      this.previewMediaList = [];
+      this.showMediaPreview = false;
+      this.files = [];
+      this.folders = [];
+      this.uploadQueue = [];
+    },
+
+    // 完整结束会话：清状态 + 清凭据 + 回到游客身份。
+    // 切换用户、退出登录、凭据失效（badCredentials）都走这里。
+    clearSession() {
+      this.resetSessionState();
+      this.clearAuthHeader();
+      this.currentUser = null;
       this.isLoggedIn = false;
       this.isGuest = true;
       this.needLogin = false;
       this.loginForm.username = '';
       this.loginForm.password = '';
       this.loginError = '';
-      // 不关闭模态框，直接切换到登录表单
+    },
+
+    // 切换用户
+    switchUser() {
+      // F-1573e8d89b：此前只翻 UI 标志，localStorage 和 axios 头里的
+      // 旧凭据原封不动，下一个人导航就能恢复上一个账号。现在完整
+      // 结束旧会话，再以游客身份刷新背景列表；模态框不关，直接显示
+      // 登录表单（取消登录时看到的也是游客视图）。
+      this.clearSession();
+      this.fetchFiles();
     },
 
     // 退出登录
     logout() {
-      this.clearAuthHeader(); // 清除认证信息
-      this.currentUser = null; // 清除用户信息
-      this.isLoggedIn = false;
-      this.isGuest = true;
-      this.needLogin = false;
+      this.clearSession();
       this.closeModal();
       this.fetchFiles(); // 刷新文件列表，显示游客视图
     },
@@ -2342,8 +2456,9 @@ export default {
     // F5：预览/下载用的单文件链接。不要直接用 rawUrl 的目录级令牌——
     // 地址栏/下载链接里的目录令牌能读整个目录（12 小时内有效）。
     // 向 /api/sign 申请只对这一个文件有效的令牌；失败时回退到目录令牌。
-    // 只读用户调 /api/sign 会 403（签名链接属于写操作），直接用目录令牌
-    // （他们本来就能读这个目录）；访客目录文件走 /api/sign 返回公开直链。
+    // 只读用户调 /api/sign 会 403（签名链接属于写操作），改用列表接口
+    // 逐文件下发的短时令牌（rawUrl 优先取 fileTokens，F-9c5893e9db）；
+    // 访客目录文件走 /api/sign 返回公开直链。
     // N4：令牌只给 10 分钟——够打开/下载，地址栏里抄走的链接一周后就
     // 失效了（/api/sign 默认是 7 天）。
     async perFileUrl(key) {
@@ -3270,7 +3385,7 @@ export default {
     // 新增：递归获取目录下所有文件和子目录
     // M6：按 marker 循环拉完；超过 20 页（40 万个对象）时抛出错误，调用方
     // （删除/移动文件夹）会中止并提示，不再删了标记就报"已删除"。
-    async getAllItems(prefix) {
+    async getAllItems(prefix, epoch = this.sessionEpoch) {
       const items = [];
       let marker = null;
       let pages = 0;
@@ -3288,9 +3403,14 @@ export default {
           headers['Authorization'] = `Basic ${savedCredentials}`;
         }
 
+        // X-32ebd0eeaf：枚举中途登出/切换用户就中止——旧响应带回的
+        // 目录令牌不能登记进游客会话，调用方（删除/移动）也会随之
+        // 中止，不会拿着不完整列表继续操作。
+        if (epoch !== this.sessionEpoch) throw new Error('会话已变更，操作已取消');
         const response = await fetch(url, { headers });
         const data = await response.json();
-        this.registerRawToken(data);
+        if (epoch !== this.sessionEpoch) throw new Error('会话已变更，操作已取消');
+        this.registerRawToken(data, epoch);
 
         // 添加文件
         items.push(...(data.value || []));
@@ -3305,7 +3425,7 @@ export default {
           });
 
           // 递归获取子目录内容
-          const subItems = await this.getAllItems(folder);
+          const subItems = await this.getAllItems(folder, epoch);
           items.push(...subItems);
         }
 
@@ -3360,6 +3480,9 @@ export default {
         return;
       }
 
+      // F-c29b3ab796：搜索结果只属于出发时的会话；登出/切换/改词后
+      // 延迟到达的结果一律丢弃。
+      const epoch = this.sessionEpoch;
       this.isSearching = true;
       this.searchResults = [];
       this.searchDepthLimited = false;
@@ -3367,18 +3490,19 @@ export default {
 
       try {
         // 递归搜索所有目录
-        const results = await this.searchInDirectory('', searchTerm);
+        const results = await this.searchInDirectory('', searchTerm, epoch);
+        if (epoch !== this.sessionEpoch || this.search.trim() !== searchTerm.trim()) return;
         this.searchResults = results;
       } catch (error) {
         console.error('全局搜索失败:', error);
       } finally {
-        this.isSearching = false;
+        if (epoch === this.sessionEpoch) this.isSearching = false;
       }
     },
 
     // 在指定目录中搜索（M6：按 marker 拉完该目录的所有页；深度上限 5 层，
     // 触及时置 searchDepthLimited，调用方在界面上提示）
-    async searchInDirectory(directory, searchTerm) {
+    async searchInDirectory(directory, searchTerm, epoch = this.sessionEpoch) {
       const results = [];
 
       try {
@@ -3395,9 +3519,10 @@ export default {
         do {
           const url = new URL(`/api/children/${apiPath(directory)}`, window.location.origin);
           if (marker) url.searchParams.set('marker', marker);
+          if (epoch !== this.sessionEpoch) return results;
           const response = await fetch(url, { headers });
           const data = await response.json();
-          this.registerRawToken(data);
+          this.registerRawToken(data, epoch);
 
           if (data.needLogin) {
             return results;
@@ -3435,7 +3560,7 @@ export default {
 
               // 递归搜索子目录（限制深度避免无限递归）
               if (folder.split('/').length < 5) { // 最多搜索5层深度
-                const subResults = await this.searchInDirectory(folder, searchTerm);
+                const subResults = await this.searchInDirectory(folder, searchTerm, epoch);
                 results.push(...subResults);
               } else {
                 this.searchDepthLimited = true;
