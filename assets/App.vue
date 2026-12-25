@@ -884,6 +884,7 @@ export default {
     usageBusy: false,
     usageError: '',
     usageMessage: '',
+    quotaRefusal: '',
     // 修改密码相关
     showChangePasswordForm: false,
     changePasswordForm: {
@@ -1557,8 +1558,11 @@ export default {
             conflictError.status = 412;
             throw conflictError;
           }
-          // 其他HTTP错误
-          const httpError = new Error(`请求失败：HTTP ${response.status} ${response.statusText}`);
+          // 其他HTTP错误：带上服务端的说明（配额超限 507、记账不可用 503 等）
+          const errorData = await response.json().catch(() => ({}));
+          if (errorData.code === 'quota_exceeded') this.quotaRefusal = errorData.error;
+          const httpError = new Error(errorData.error || `请求失败：HTTP ${response.status} ${response.statusText}`);
+          httpError.status = response.status; // 服务端说明里可能含 “401” 这样的数字，别被下面当成权限错误
           console.log('❌ copyPaste HTTP错误:', httpError);
           throw httpError;
         }
@@ -1578,7 +1582,7 @@ export default {
         }
 
         // 检查是否是网络错误导致的权限问题
-        if (error.message && (error.message.includes('401') || error.message.includes('403'))) {
+        if (!error.status && error.message && (error.message.includes('401') || error.message.includes('403'))) {
           const authError = new Error(`权限不足：无法写入到目标路径 ${target}`);
           authError.isAuthError = true;
           authError.originalError = error;
@@ -2902,6 +2906,7 @@ export default {
       // 标志必须在它们之前就置上，否则连点会在弹框期间溜进来第二遍）；
       // 标志在 finally 里清除，任何提前返回/报错都不会卡住
       this.isPasting = true;
+      this.quotaRefusal = '';
       try {
         // N3：把目标目录快照下来——粘贴执行中有 await，期间用户仍可导航；
         // 后面一律用 targetDir，不再现读 this.cwd，否则剩余的项会被写到
@@ -3079,6 +3084,9 @@ export default {
         }
         if (folderNotes.length > 0) {
           msg += `；${folderNotes.join('；')}`;
+        }
+        if (copyFailed.length > 0 && this.quotaRefusal) {
+          msg += `；${this.quotaRefusal}`;
         }
         if (copyFailed.length === 0 && deleteFailed.length === 0) {
           this.showCustomToast(msg, 'success');
