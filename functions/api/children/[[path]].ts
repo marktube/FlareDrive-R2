@@ -10,6 +10,7 @@ import {
 } from "@/utils/auth";
 import { signToken, sessionTokenExpiry, fileTokenExpiry } from "@/utils/signing";
 import { thumbnailKeyForDigest } from "@/utils/thumbnails";
+import { publicMeta } from "@/utils/usage";
 
 const MAX_PAGES = 20; // 每页最多 1000 个对象
 
@@ -76,7 +77,7 @@ export async function onRequestGet(context) {
         size,
         uploaded,
         httpMetadata,
-        customMetadata,
+        customMetadata: publicMeta(customMetadata), // 不把 fd-owner（账户名）给读者
       }));
 
     const folders = [...folderSet]

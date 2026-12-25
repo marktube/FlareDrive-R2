@@ -1,0 +1,11 @@
+{
+  "name": "flaredrive-usage-tests",
+  "private": true,
+  "type": "module",
+  "description": "Quota/usage suite: runs the real Pages Functions handlers in workerd (Miniflare R2 + D1). Not part of the deployed site.",
+  "scripts": {
+    "build": "node build.mjs ../.. worker.bundle.mjs",
+    "test": "npm run build && node t_usage.mjs ./worker.bundle.mjs"
+  },
+  "devDependencies": { "esbuild": "0.28.2", "miniflare": "3.20250718.3" }
+}

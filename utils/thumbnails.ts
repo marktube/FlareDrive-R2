@@ -36,7 +36,9 @@ function digestOf(obj: any): string | null {
 export async function deleteUnreferencedThumbnails(
   bucket: any,
   digests: string[],
-  deletedKeys: string[]
+  deletedKeys: string[],
+  // 用量统计：真正删掉的缩略图对象（key/size/owner），由调用方记账
+  onDeleted?: (removed: any[]) => Promise<void>
 ): Promise<void> {
   const targets = [...new Set((digests || []).filter((d) => DIGEST_RE.test(d || "")))];
   if (!targets.length) return;
@@ -59,11 +61,16 @@ export async function deleteUnreferencedThumbnails(
       cursor = list.cursor;
     }
     if (!complete) return;
+    const removed: any[] = [];
     for (const digest of targets) {
       if (referenced.has(digest)) continue;
       const key = thumbnailKeyForDigest(digest);
-      if (key) await bucket.delete(key);
+      if (!key) continue;
+      const head = onDeleted ? await bucket.head(key) : null;
+      await bucket.delete(key);
+      if (head) removed.push(head);
     }
+    if (onDeleted && removed.length) await onDeleted(removed);
   } catch {
     // 尽力而为：缩略图清理失败不影响文件删除。
   }

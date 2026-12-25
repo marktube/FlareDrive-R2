@@ -23,12 +23,12 @@
     <div v-if="showModal" class="modal-overlay" @click="closeModal">
       <div class="modal-content" @click.stop>
         <div class="modal-header">
-          <h3>{{ showChangePasswordForm ? '修改密码' : (isLoggedIn ? '用户管理' : '登录') }}</h3>
+          <h3>{{ showChangePasswordForm ? '修改密码' : (isLoggedIn && showUsage ? '存储用量' : (isLoggedIn ? '用户管理' : '登录')) }}</h3>
           <button class="close-button" @click="closeModal">&times;</button>
         </div>
         <div class="modal-body">
           <!-- 已登录状态 -->
-          <div v-if="isLoggedIn && !showChangePasswordForm" class="user-info">
+          <div v-if="isLoggedIn && !showChangePasswordForm && !showUsage" class="user-info">
             <div class="current-user">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="#4CAF50">
                 <path d="M12,4A4,4 0 0,1 16,8A4,4 0 0,1 12,12A4,4 0 0,1 8,8A4,4 0 0,1 12,4M12,14C16.42,14 20,15.79 20,18V20H4V18C4,15.79 7.58,14 12,14Z" />
@@ -39,10 +39,54 @@
               </div>
             </div>
             <div class="user-actions">
+              <button @click="openUsage" class="switch-user-button">存储用量</button>
               <button @click="openChangePasswordForm" class="switch-user-button">修改密码</button>
               <button @click="switchUser" class="switch-user-button">切换用户</button>
               <button @click="logout" class="logout-button">退出登录</button>
             </div>
+          </div>
+
+          <!-- 存储用量 -->
+          <div v-else-if="isLoggedIn && showUsage" class="usage-panel">
+            <div v-if="usageLoading">加载中...</div>
+            <div v-else-if="usageError" class="error-message">{{ usageError }}</div>
+            <div v-else-if="usage && usage.enabled === false">{{ usage.message }}</div>
+            <template v-else-if="usage">
+              <div v-if="!usage.initialized" class="usage-note">用量统计尚未完成初始化（对象过多或正在回填），数字可能不完整。</div>
+              <p class="usage-line"><b>我的用量</b>：{{ fmtBytes(usage.me.bytes) }}（{{ usage.me.files }} 个文件）
+                <span v-if="usage.me.quota !== null && usage.me.quota !== undefined"> / 配额 {{ fmtBytes(usage.me.quota) }}</span>
+                <span v-else-if="usage.me.exempt"> · 管理员不受个人配额限制</span>
+                <span v-else> · 无个人配额</span>
+                <span v-if="usage.me.pending"> · 上传中预留 {{ fmtBytes(usage.me.pending) }}</span>
+              </p>
+              <div v-if="usage.me.quota" class="usage-bar"><div class="usage-fill" :style="{ width: Math.min(100, usage.me.bytes * 100 / usage.me.quota) + '%' }"></div></div>
+              <template v-if="usage.dirs && usage.dirs.length">
+                <p class="usage-line"><b>我可以查看的目录</b></p>
+                <table class="usage-table"><tbody>
+                  <tr v-for="d in usage.dirs" :key="d.name"><td>{{ d.name || '（根目录文件）' }}</td><td>{{ fmtBytes(d.bytes) }}</td><td>{{ d.files }} 个文件</td></tr>
+                </tbody></table>
+              </template>
+              <template v-if="usage.site">
+                <p class="usage-line"><b>全站</b>：{{ fmtBytes(usage.site.bytes) }}（{{ usage.site.files }} 个文件）
+                  · 免费额度 {{ fmtBytes(usage.site.freeTier) }}<span v-if="usage.site.ceiling"> · 写入上限 {{ fmtBytes(usage.site.ceiling) }}</span><span v-else> · 未设写入上限</span></p>
+                <div class="usage-bar"><div class="usage-fill" :style="{ width: Math.min(100, usage.site.bytes * 100 / usage.site.freeTier) + '%' }"></div></div>
+                <p class="usage-line"><b>各账户</b></p>
+                <table class="usage-table"><tbody>
+                  <tr v-for="o in usage.owners" :key="o.owner"><td>{{ o.owner || '（未归属的旧文件）' }}</td><td>{{ fmtBytes(o.bytes) }}</td><td>{{ o.files }} 个</td><td>{{ o.quota === null ? '无配额' : '配额 ' + fmtBytes(o.quota) }}</td></tr>
+                </tbody></table>
+                <p class="usage-line"><b>各顶层目录</b></p>
+                <table class="usage-table"><tbody>
+                  <tr v-for="t in usage.tops" :key="t.name"><td>{{ t.name === '' ? '（根目录文件）' : (t.name === '_$flaredrive$' ? '（缩略图）' : t.name) }}</td><td>{{ fmtBytes(t.bytes) }}</td><td>{{ t.files }} 个</td></tr>
+                </tbody></table>
+                <p class="usage-line">
+                  <button class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(false)">检查漂移</button>
+                  <button class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(true)">对账并修正</button>
+                </p>
+                <p v-if="usage.meta && usage.meta.dirty" class="usage-note">计数器可能有偏差，建议对账。</p>
+                <p v-if="usageMessage" class="usage-note">{{ usageMessage }}</p>
+              </template>
+            </template>
+            <div class="form-actions"><button type="button" @click="closeUsage" class="cancel-button">返回</button></div>
           </div>
 
           <!-- 修改密码表单 -->
@@ -833,6 +877,13 @@ export default {
     },
     loginLoading: false,
     loginError: '',
+    // 存储用量相关
+    showUsage: false,
+    usage: null,
+    usageLoading: false,
+    usageBusy: false,
+    usageError: '',
+    usageMessage: '',
     // 修改密码相关
     showChangePasswordForm: false,
     changePasswordForm: {
@@ -1731,6 +1782,60 @@ export default {
       this.loginError = '';
       this.loginLoading = false;
       this.closeChangePasswordForm();
+      this.showUsage = false;
+    },
+
+    // 存储用量：自己的用量/配额 + 自己能读的顶层目录；管理员另有全站/各账户/对账
+    fmtBytes(n) {
+      if (n === null || n === undefined) return '-';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let i = 0;
+      let x = n;
+      while (x >= 1000 && i < units.length - 1) { x /= 1000; i++; }
+      return (i === 0 ? Math.round(x) : x.toFixed(x >= 100 ? 0 : 1)) + ' ' + units[i];
+    },
+    async usageRequest(method, body) {
+      const headers = {};
+      const savedCredentials = localStorage.getItem('authCredentials');
+      if (savedCredentials) headers['Authorization'] = `Basic ${savedCredentials}`;
+      if (body) headers['Content-Type'] = 'application/json';
+      const response = await fetch('/api/usage', { method, headers, body: body ? JSON.stringify(body) : undefined });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
+      return data;
+    },
+    async openUsage() {
+      this.showUsage = true;
+      this.usageError = '';
+      this.usageMessage = '';
+      this.usageLoading = true;
+      try {
+        this.usage = await this.usageRequest('GET');
+      } catch (error) {
+        this.usageError = error.message;
+      } finally {
+        this.usageLoading = false;
+      }
+    },
+    closeUsage() {
+      this.showUsage = false;
+    },
+    async usageReconcile(repair) {
+      this.usageBusy = true;
+      this.usageMessage = '';
+      try {
+        const r = await this.usageRequest('POST', { action: 'reconcile', repair });
+        this.usageMessage = !r.complete
+          ? `扫描了 ${r.scanned} 个对象但未扫完（超过 2 万个），没有修改计数器`
+          : r.drift.length === 0
+            ? `扫描 ${r.scanned} 个对象，计数器与实际一致`
+            : (r.repaired ? `发现 ${r.drift.length} 项偏差，已修正` : (repair ? '扫描期间有新的写入，未应用修正，请重试' : `发现 ${r.drift.length} 项偏差（未修正）`));
+        this.usage = await this.usageRequest('GET');
+      } catch (error) {
+        this.usageMessage = '对账失败：' + error.message;
+      } finally {
+        this.usageBusy = false;
+      }
     },
 
     // 打开修改密码表单
@@ -3092,6 +3197,8 @@ export default {
           };
           if (thumbnailDigest) headers["fd-thumbnail"] = thumbnailDigest;
           if (file.size >= SIZE_LIMIT) {
+            // 告诉服务端文件总大小：配额不足时在传第一片之前就拒绝
+            headers["fd-size"] = String(file.size);
             await multipartUpload(`${basedir}${uploadName}`, file, {
               headers,
               onUploadProgress,
@@ -3642,6 +3749,13 @@ export default {
 </script>
 
 <style>
+.usage-panel .usage-line { margin: 8px 0; }
+.usage-panel .usage-note { color: #b26a00; margin: 8px 0; font-size: 13px; }
+.usage-panel .usage-bar { height: 8px; border-radius: 4px; background: rgba(128,128,128,.25); overflow: hidden; }
+.usage-panel .usage-fill { height: 100%; background: #4CAF50; }
+.usage-panel .usage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.usage-panel .usage-table td { padding: 3px 6px; border-bottom: 1px solid rgba(128,128,128,.2); }
+
 /* 剪切中的文件/文件夹：置灰，提示“待移动”；粘贴或取消后恢复 */
 .cut-file {
   opacity: 0.45;
