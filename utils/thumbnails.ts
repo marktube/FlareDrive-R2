@@ -37,8 +37,8 @@ export async function deleteUnreferencedThumbnails(
   bucket: any,
   digests: string[],
   deletedKeys: string[],
-  // 用量统计：真正删掉的缩略图对象（key/size/owner），由调用方记账
-  onDeleted?: (removed: any[]) => Promise<void>
+  // 用量统计：删掉的缩略图 key，由调用方同步账本
+  onDeleted?: (removed: string[]) => Promise<unknown>
 ): Promise<void> {
   const targets = [...new Set((digests || []).filter((d) => DIGEST_RE.test(d || "")))];
   if (!targets.length) return;
@@ -61,14 +61,13 @@ export async function deleteUnreferencedThumbnails(
       cursor = list.cursor;
     }
     if (!complete) return;
-    const removed: any[] = [];
+    const removed: string[] = [];
     for (const digest of targets) {
       if (referenced.has(digest)) continue;
       const key = thumbnailKeyForDigest(digest);
       if (!key) continue;
-      const head = onDeleted ? await bucket.head(key) : null;
       await bucket.delete(key);
-      if (head) removed.push(head);
+      removed.push(key);
     }
     if (onDeleted && removed.length) await onDeleted(removed);
   } catch {

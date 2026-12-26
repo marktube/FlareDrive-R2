@@ -20,7 +20,6 @@ import {
   userCanTraverse,
   isSafeKey,
   isInternalPath,
-  INTERNAL_PREFIX,
   FOLDER_MARKER,
   UserInfo,
 } from "@/utils/auth";
@@ -31,8 +30,8 @@ import { deleteSharesForKeys } from "@/utils/shares";
 import { encodeKeyForUrl } from "@/utils/signing";
 import { isAppleJunkKey } from "@/utils/apple-junk";
 import {
-  OWNER_META, Deltas, Entry, entryOf, accounting, beginWrite, finishWrite, recordDeletes,
-  reserve, release, commit, markDirty, isTracked, isRefusal,
+  OWNER_META, STAGING_PREFIX, Held, accounting, guardedPut, syncKeys, reserve, release, heartbeat, isRefusal,
+  parseContentLength, capStream, onlyIfFor, isCounted,
 } from "@/utils/usage";
 
 const DAV_BASE = "/dav/";
@@ -93,18 +92,17 @@ async function listAllKeys(
   bucket,
   prefix: string,
   withMetadata = false
-): Promise<{ keys: string[]; truncated: boolean; digests: string[]; entries: Entry[] }> {
+): Promise<{ keys: string[]; truncated: boolean; digests: string[]; objects: any[] }> {
   const keys: string[] = [];
   const digests: string[] = [];
-  const entries: Entry[] = [];
+  const objects: any[] = [];
   let cursor: string | undefined = undefined;
   let truncated = false;
   for (let page = 0; page < LIST_ALL_MAX_PAGES; page++) {
-    // 用量统计需要每个对象的大小和归属（customMetadata 里的 fd-owner），总是带上
-    const list = await bucket.list({ prefix, cursor, include: ["customMetadata"] });
+    const list = await bucket.list({ prefix, cursor, include: withMetadata ? ["customMetadata"] : [] });
     for (const o of list.objects) {
       keys.push(o.key);
-      entries.push(entryOf(o));
+      objects.push(o);
       const d = o.customMetadata?.thumbnail;
       if (withMetadata && typeof d === "string") digests.push(d);
     }
@@ -112,7 +110,7 @@ async function listAllKeys(
     if (!list.truncated) break;
     cursor = list.cursor;
   }
-  return { keys, truncated, digests, entries };
+  return { keys, truncated, digests, objects };
 }
 
 async function deleteKeys(bucket, keys: string[]): Promise<void> {
@@ -122,14 +120,22 @@ async function deleteKeys(bucket, keys: string[]): Promise<void> {
 }
 
 // stampOwner：COPY 的副本归复制者（传用户名）；MOVE 保持原归属（传 null，原样带过去）。
-async function copyObject(bucket, from: string, to: string, stampOwner: string | null = null): Promise<boolean> {
+// onlyIf：最终目标用条件写入，期间被别人写过就返回 "conflict"，不覆盖。
+async function copyObject(
+  bucket,
+  from: string,
+  to: string,
+  stampOwner: string | null,
+  onlyIf?: Record<string, string>
+): Promise<"ok" | "missing" | "conflict"> {
   const source = await bucket.get(from);
-  if (!source) return false;
-  await bucket.put(to, source.body, {
+  if (!source) return "missing";
+  const written = await bucket.put(to, source.body, {
     httpMetadata: source.httpMetadata,
     customMetadata: stampOwner === null ? source.customMetadata : { ...(source.customMetadata || {}), [OWNER_META]: stampOwner },
+    onlyIf,
   });
-  return true;
+  return written ? "ok" : "conflict";
 }
 
 // ---------------------------------------------------------------------------
@@ -274,41 +280,40 @@ async function putFile(context, bucket, user: UserInfo, path: string, wantDir: b
 
   // R2 的流式写入需要事先知道长度；没有 Content-Length（分块传输）时只能先读进内存
   let body: any = request.body;
-  const length = request.headers.get("Content-Length");
+  const length = parseContentLength(request.headers);
+  if (Number.isNaN(length)) return text(400, "Content-Length 无效");
   let size: number;
   if (length === null) {
     const buffered = await request.arrayBuffer();
     if (buffered.byteLength > MAX_BUFFERED_UPLOAD) return text(413, "文件过大，请使用带 Content-Length 的上传");
     body = buffered;
     size = buffered.byteLength;
-  } else if (length === "0" || !body) {
-    body = new Uint8Array(0);
-    size = 0;
   } else {
-    size = /^\d+$/.test(length) ? parseInt(length, 10) : 0;
+    body = capStream(body, length);
+    size = length;
   }
 
   // 配额：有 Content-Length 的在读取请求体之前就预留/拒绝；分块上传的在缓冲之后按
-  // 实际大小预留（缓冲上限 64 MiB）。超额返回 507 Insufficient Storage（RFC 4918）。
+  // 实际大小预留。超额返回 507 Insufficient Storage（RFC 4918）。
   const acct = await accounting(context.env, bucket, user);
-  let ticket: any = null;
-  if (acct) {
-    const t = await beginWrite(acct, path, size, oldObj);
-    if (isRefusal(t)) return text(t.status, t.body.error);
-    ticket = t;
-  }
   const contentType = pickContentType(request.headers.get("Content-Type"), path);
-  let putObj;
+  let result: any;
   try {
-    putObj = await bucket.put(path, body, {
-      httpMetadata: contentType ? { contentType } : undefined,
-      customMetadata: { [OWNER_META]: user.username },
-    });
-  } catch (e) {
-    if (acct) await release(acct, ticket?.id ?? null);
+    result = await guardedPut(acct, path, size, !existed, () =>
+      bucket.put(path, body, {
+        httpMetadata: contentType ? { contentType } : undefined,
+        customMetadata: { [OWNER_META]: user.username },
+        onlyIf: onlyIfFor(oldObj),
+      })
+    );
+  } catch (e: any) {
+    if (/FixedLengthStream|content.?length|expected \d+ bytes|too (many|few) bytes/i.test(String(e?.message || e))) {
+      return text(400, "请求体长度与 Content-Length 不符");
+    }
     throw e;
   }
-  if (acct && ticket) await finishWrite(acct, ticket, path, putObj?.size ?? size);
+  if (result.refusal) return text(result.refusal.status, result.refusal.body.error);
+  if (!result.obj) return text(412, "文件在写入期间被其他请求修改，请重试");
   return text(existed ? 204 : 201);
 }
 
@@ -324,12 +329,12 @@ async function deleteResource(context, bucket, user: UserInfo, path: string, wan
     // N1：resolve() 里已经 head 过，缩略图摘要直接取现成的。
     const digest = res.object?.customMetadata?.thumbnail ?? null;
     await bucket.delete(path);
-    // 用量：删除的字节还给归属账户（含顺带删掉的缩略图）
+    // 用量：账本按 R2 现状同步（含顺带删掉的缩略图）
     const acct = await accounting(context.env, bucket, user);
-    if (acct) await recordDeletes(acct, [entryOf(res.object)]);
+    if (acct) await syncKeys(bucket, acct.db, [path]);
     // 删缩略图是尽力而为：摘要被其他文件共享时不删，清理失败也不影响 204。
     if (digest)
-      await deleteUnreferencedThumbnails(bucket, [digest], [path], acct ? (removed) => recordDeletes(acct, removed.map(entryOf)) : undefined);
+      await deleteUnreferencedThumbnails(bucket, [digest], [path], acct ? (removed) => syncKeys(bucket, acct.db, removed) : undefined);
     // N8：删文件时撤销指向它的分享（见 items DELETE）。
     await deleteSharesForKeys(bucket, [path]);
     return text(204);
@@ -340,12 +345,12 @@ async function deleteResource(context, bucket, user: UserInfo, path: string, wan
   if (!userCanWrite(user, context.env, prefix)) return text(404, "Not found");
   // L11：目录过大时拒绝删除，而不是删掉不完整的 key 集合后报成功
   // N1：一次列表同时拿到 key 和缩略图摘要（删完就读不到了）。
-  const { keys, truncated, digests, entries } = await listAllKeys(bucket, prefix, true);
+  const { keys, truncated, digests } = await listAllKeys(bucket, prefix, true);
   if (truncated) return text(507, "目录过大，无法完整删除，请分批操作");
   await deleteKeys(bucket, keys);
   const acct = await accounting(context.env, bucket, user);
-  if (acct) await recordDeletes(acct, entries);
-  await deleteUnreferencedThumbnails(bucket, digests, keys, acct ? (removed) => recordDeletes(acct, removed.map(entryOf)) : undefined);
+  if (acct) await syncKeys(bucket, acct.db, keys);
+  await deleteUnreferencedThumbnails(bucket, digests, keys, acct ? (removed) => syncKeys(bucket, acct.db, removed) : undefined);
   // N8：删目录时撤销指向其中文件的分享（见 items DELETE）。
   await deleteSharesForKeys(bucket, keys);
   return text(204);
@@ -365,7 +370,10 @@ async function mkcol(context, bucket, user: UserInfo, path: string): Promise<Res
   const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
   if (parent && (await resolve(bucket, parent, true)).kind !== "dir") return text(409, "上级目录不存在");
 
-  await bucket.put(marker, new Uint8Array(0));
+  // 只创建：并发写进来的非空同名对象不能被空标记盖掉
+  if (!(await bucket.put(marker, new Uint8Array(0), { onlyIf: { etagDoesNotMatch: "*" } }))) return text(405, "同名文件或目录已存在", { Allow: ALLOW });
+  const acct = await accounting(context.env, bucket, user);
+  if (acct) await syncKeys(bucket, acct.db, [marker]);
   return text(201);
 }
 
@@ -447,47 +455,72 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   // （替换而不是合并；文件/目录类型互换时，旧目标的整个 key 也在这里面）。
   // L11：旧目标过大、枚举不完整时直接拒绝，避免清理掉不完整的集合。
   let oldDstKeys: string[] = [];
-  let oldEntries: Entry[] = []; // 旧目标的大小/归属（用量统计）
+  let oldObjects: any[] = []; // 旧目标（大小/归属用于配额抵扣，etag 用于条件写入）
   if (existing.kind === "dir") {
-    const listed = await listAllKeys(bucket, dstPrefix);
+    const listed = await listAllKeys(bucket, dstPrefix, true);
     if (listed.truncated) return text(507, "目标目录过大，无法完整枚举，请分批操作");
     oldDstKeys = listed.keys;
-    oldEntries = listed.entries;
+    oldObjects = listed.objects;
   } else if (existing.kind === "file") {
     oldDstKeys = [to];
-    oldEntries = [entryOf(existing.object)];
+    oldObjects = [existing.object];
   }
+  const oldByKey = new Map<string, any>(oldObjects.map((o) => [o.key, o]));
 
-  // 用量统计：源的大小/归属。L11：源目录过大、枚举不完整时直接拒绝，不能只复制其中一部分。
-  let srcListed: Awaited<ReturnType<typeof listAllKeys>> | null = null;
-  let srcEntries: Entry[];
+  // L11：源目录过大、枚举不完整时直接拒绝，不能只复制其中一部分。
+  let srcKeys: string[] = [path];
+  let srcObjects: any[] = isDir ? [] : [(src as any).object];
   if (isDir) {
-    srcListed = await listAllKeys(bucket, srcPrefix);
-    if (srcListed.truncated) return text(507, "源目录过大，无法完整复制，请分批操作");
-    srcEntries = srcListed.entries;
-  } else {
-    srcEntries = [entryOf((src as any).object)];
+    const listed = await listAllKeys(bucket, srcPrefix, true);
+    if (listed.truncated) return text(507, "源目录过大，无法完整复制，请分批操作");
+    srcKeys = listed.keys;
+    srcObjects = listed.objects;
   }
   // COPY 的副本归复制者；MOVE 保持原归属（改名/移动不换主人）。
   const stamp: string | null = move ? null : user.username;
-  // 配额：只有 COPY 会产生净新增字节，先按净增量预留（覆盖旧目标时扣掉被替换的字节）。
-  // MOVE 的账户归属不变、全站字节只减不增，不需要额度。暂存区是临时的，不计额度
-  //（COPY/MOVE 期间全站瞬时最多多出一份源的大小，完成或中止后清掉）。
+  const stagePrefix = STAGING_PREFIX + crypto.randomUUID() + "/";
+
+  // 配额：
+  //   - COPY 的净增字节计入复制者和全站；
+  //   - 暂存副本（和 MOVE 提交时源/目标的并存）是真实占用的 R2 空间，另外按全站
+  //     上限预留（不算账户配额，所以配额将满的账户仍能改名）。
   const acct = await accounting(env, bucket, user);
-  let resId: string | null = null;
-  if (acct && !move) {
-    const copied = srcEntries.filter((e) => isTracked(e.key) && !(isDir && isAppleJunkKey(e.key)));
-    const bytes = copied.reduce((n, e) => n + e.size, 0);
-    const olds = oldEntries.filter((e) => isTracked(e.key));
-    const r = await reserve(acct, {
-      key: to,
-      bytes,
-      creditOwner: olds.filter((e) => e.owner === acct.owner).reduce((n, e) => n + e.size, 0),
-      creditSite: olds.reduce((n, e) => n + e.size, 0),
-    });
-    if (isRefusal(r)) return text(r.status, r.body.error);
-    resId = r.id;
+  const held: Held[] = [];
+  if (acct) {
+    const copied = srcObjects.filter((o) => !(isDir && isAppleJunkKey(o.key)));
+    const total = copied.reduce((n, o) => n + o.size, 0);
+    const largest = copied.reduce((n, o) => Math.max(n, o.size), 0);
+    const replaced = oldObjects.reduce((n, o) => n + o.size, 0);
+    const extra = move
+      ? total + (isDir ? largest : dstExisted ? Math.max(total - replaced, 0) : 0)
+      : isDir
+        ? largest + Math.min(total, replaced)
+        : dstExisted ? total : 0;
+    const claim = async (p: Parameters<typeof reserve>[1]) => {
+      const r = await reserve(acct, p);
+      if (isRefusal(r)) return r;
+      if ((r as any).id) held.push({ id: p.id, key: p.key });
+      return null;
+    };
+    let refused = null;
+    if (!move) {
+      // 目标 key 本身的旧对象由预留语句自动抵扣，这里只抵扣目录里的其它旧对象
+      const others = oldObjects.filter((o) => o.key !== to && isCounted(o.key));
+      refused = await claim({
+        id: crypto.randomUUID(), key: to, bytes: total, kind: "put", ttl: 600,
+        creditOwner: others.filter((o) => o.customMetadata?.[OWNER_META] === acct.owner).reduce((n, o) => n + o.size, 0),
+        creditSite: others.reduce((n, o) => n + o.size, 0),
+      });
+    }
+    if (!refused && extra > 0) {
+      refused = await claim({ id: crypto.randomUUID(), key: stagePrefix, bytes: extra, kind: "stage", ttl: 600 });
+    }
+    if (refused) {
+      for (const h of held) await release(acct, h);
+      return text(refused.status, refused.body.error);
+    }
   }
+  const stopHeartbeat = acct ? heartbeat(acct, held) : () => {};
   let staleDeleted: string[] = [];
 
   // H3/M5：两阶段复制。阶段一先把全部内容写到暂存区（源和原目标
@@ -498,16 +531,22 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   // 不能放在目标目录里——此前暂存副本在目标树下，对目标有读权限但对源
   // 无权的用户能在提交前（或清理失败后）直接读到源文件内容。内部前缀
   // 任何账户都列不出、读不到（userCanRead/userCanTraverse 直接拒绝）。
-  const stagePrefix = INTERNAL_PREFIX + "staging/" + crypto.randomUUID() + "/";
   const staged: string[] = []; // 已写入暂存区、尚未提交的 key
   const committed: string[] = []; // 已提交到最终位置的 key
   let committedAll = false; // 全部提交完成之后，失败也不再回滚已提交的文件
-  const abort = async (msg: string): Promise<Response> => {
-    if (acct) {
-      await release(acct, resId);
-      // 提交了一部分又失败：计数器和 R2 对不上，标记待对账
-      if (committed.length > 0) await markDirty(acct);
-    }
+  // 成功或失败都一样：把账本同步到 R2 的实际状态（已提交多少记多少），
+  // 同步成功才释放预留；同步失败则预留继续占着。
+  const settle = async () => {
+    stopHeartbeat();
+    if (!acct) return;
+    let leftovers: string[] = [];
+    try {
+      leftovers = (await bucket.list({ prefix: stagePrefix, limit: 1000 })).objects.map((o) => o.key);
+    } catch {}
+    const ok = await syncKeys(bucket, acct.db, [...committed, ...staleDeleted, to, ...leftovers]);
+    if (ok) await syncKeys(bucket, acct.db, move ? srcKeys : [], held);
+  };
+  const abort = async (msg: string, status = 507): Promise<Response> => {
     try {
       await deleteKeys(bucket, staged);
     } catch {}
@@ -518,8 +557,11 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         await deleteKeys(bucket, committed);
       } catch {}
     }
-    return text(507, msg);
+    await settle();
+    return text(status, msg);
   };
+  const lost = (msg: string) => abort("目标在复制期间被其他请求修改，" + msg, 412);
+  const conditionFor = (key: string) => onlyIfFor(oldByKey.get(key) || null);
   try {
     if (!isDir) {
       if (dstExisted) {
@@ -527,27 +569,31 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         // 本身是原子的，提交失败时旧文件仍在；临时 key 同样不能放在
         // 目标目录下，理由见 F-6373d0c791）。
         const tmp = stagePrefix + "tmp";
-        if (!(await copyObject(bucket, path, tmp, stamp))) return await abort("复制失败，目标未改动");
+        if ((await copyObject(bucket, path, tmp, stamp)) !== "ok") return await abort("复制失败，目标未改动");
         staged.push(tmp);
-        if (!(await copyObject(bucket, tmp, to, stamp))) return await abort("复制失败，目标未改动");
+        const r = await copyObject(bucket, tmp, to, stamp, conditionFor(to));
+        if (r === "conflict") return await lost("目标未改动");
+        if (r !== "ok") return await abort("复制失败，目标未改动");
         committed.push(to);
         await bucket.delete(tmp);
         staged.splice(staged.indexOf(tmp), 1);
       } else {
-        if (!(await copyObject(bucket, path, to, stamp))) return await abort("复制失败，目标未改动");
+        const r = await copyObject(bucket, path, to, stamp, conditionFor(to));
+        if (r === "conflict") return await lost("目标未改动");
+        if (r !== "ok") return await abort("复制失败，目标未改动");
         committed.push(to);
       }
       committedAll = true;
       if (move) await bucket.delete(path);
     } else {
-      const keys = srcListed!.keys; // 已在上面枚举并检查过完整性
+      const keys = srcKeys; // 已在上面枚举并检查过完整性
       // 阶段一：暂存全部源文件（源和目标都原封不动）
       for (const key of keys) {
         // 苹果垃圾文件不进新目录（元数据，不是内容）；MOVE 时它们仍随源
         // 一起删掉（下面的 deleteKeys 用的是完整 keys），等于顺手清理。
         if (isAppleJunkKey(key)) continue;
         const stagedKey = stagePrefix + key.slice(srcPrefix.length);
-        if (!(await copyObject(bucket, key, stagedKey, stamp))) {
+        if ((await copyObject(bucket, key, stagedKey, stamp)) !== "ok") {
           return await abort("复制失败，源和目标均未改动");
         }
         staged.push(stagedKey);
@@ -560,8 +606,10 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
       // 阶段二：逐个提交到最终位置（提交完成后删除暂存副本）
       for (const stagedKey of [...staged]) {
         const target = dstPrefix + stagedKey.slice(stagePrefix.length);
-        if (!(await copyObject(bucket, stagedKey, target, stamp))) {
-          return await abort(dstExisted ? "复制失败，目标可能已被部分更新" : "复制失败，操作已取消");
+        const r = await copyObject(bucket, stagedKey, target, stamp, conditionFor(target));
+        if (r !== "ok") {
+          const msg = dstExisted ? "复制失败，目标可能已被部分更新" : "复制失败，操作已取消";
+          return r === "conflict" ? await lost(msg) : await abort(msg);
         }
         committed.push(target);
         await bucket.delete(stagedKey);
@@ -583,28 +631,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     return await abort("复制过程中出错，操作已取消");
   }
 
-  // 用量：全部提交（和 MOVE 删源）成功后一次性更新计数器。
-  if (acct) {
-    const d = new Deltas();
-    const oldMap = new Map(oldEntries.map((e) => [e.key, e]));
-    for (const e of srcEntries) {
-      if (isDir && isAppleJunkKey(e.key)) continue; // 垃圾文件不进新目录
-      const dstKey = isDir ? dstPrefix + e.key.slice(srcPrefix.length) : to;
-      d.add({ key: dstKey, size: e.size, owner: move ? e.owner : acct.owner });
-      const replaced = oldMap.get(dstKey);
-      if (replaced) {
-        d.sub(replaced);
-        oldMap.delete(dstKey);
-      }
-    }
-    for (const k of staleDeleted) {
-      const o = oldMap.get(k);
-      if (o) d.sub(o);
-    }
-    if (move) for (const e of srcEntries) d.sub(e);
-    await commit(acct, resId, d);
-  }
-
+  await settle();
   return text(dstExisted ? 204 : 201);
 }
 

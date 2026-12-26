@@ -1,64 +1,78 @@
-// 用量统计与配额（D1 计数器 + 预留 + 对账扫描）。设计说明见 README "存储用量与配额"。
+// 用量统计与配额（D1 账本 + 计数器 + 预留）。设计说明见 README "存储用量与配额"。
 //
-// 模型（混合）：
-//   - usage_counters：按 owner（账户）/ top（顶层目录）/ site（全站）三个维度的
-//     字节数和文件数，每次写入、删除在 R2 操作完成后用一次 db.batch 增减。
-//   - usage_reservations：写入前先"预留"字节（单条原子 INSERT…WHERE 同时检查
-//     账户配额和全站上限，口径 = 计数器 + 所有未过期预留），R2 写入成功后换成
-//     计数器增量，失败则释放。并行上传抢最后几个字节时只有放得下的那些预留成功；
-//     崩溃/放弃的预留（含分片上传）到期自动失效，不会永久占用额度。
-//   - 对账扫描（reconcile）：列一遍 R2 重算全部计数，和计数器比对，可一键修正；
-//     也是已有对象的初始回填。R2 与 D1 之间没有事务，两步之间失败会产生漂移，
-//     扫描就是兜底。
+// 模型：
+//   - usage_objects：逐对象账本（key → 归属、大小）。
+//   - usage_counters：账本按 账户 / 顶层目录 / 全站 的合计，和账本在同一个
+//     事务（db.batch）里增减，所以两者恒等。
+//   - 账本不靠"加减增量"维护，而是"同步"：R2 操作之后读一次 R2 的现状写进账本，
+//     写完再读一次，变了就重做（syncKeys）。重复删除、并发覆盖、删后重建、
+//     COPY/MOVE 半途失败，最后一个同步者看到的就是 R2 的最终状态，不会多扣漏记。
+//   - usage_reservations：写入前原子预留（单条 INSERT…SELECT…WHERE）。占用口径 =
+//     计数器 + Σ(每个 key 上未过期预留合计 − 该 key 现有对象大小，下限 0)。
 //
-// 归属规则：每个新写入的对象在 customMetadata 里打 fd-owner=<用户名> 戳（最后一个
-// 写入该路径的账户）。没有戳的旧文件归 owner ""（"未归属"）：计入全站和目录合计，
-// 不占任何账户的配额。COPY 的副本归复制者；MOVE 保持原归属（改名不换主人）。
-// 缩略图（_$flaredrive$/thumbnails/）计入创建者和全站；其余内部对象（分享记录、
-// 签名密钥、DAV 暂存区）不计入计数器，只在对账时单独汇报。目录标记（_$folder$）
-// 是 0 字节，不计。
+// 归属：新对象带 fd-owner=<用户名>；没有戳的旧文件归 ""（未归属），只计全站和
+// 目录合计。计入账本的对象：所有用户文件（含非空的 _$folder$）、缩略图、DAV 暂存
+// 对象。分享记录和签名密钥由服务端生成、大小和条数有界，不计。
 //
-// 故障策略：没有绑定 D1 → 不统计、不限额；D1 出错 → 默认 fail-open 并在日志里大声
-// 报（与登录限流一致，且 D1 同时是账号库）；QUOTA_FAIL_CLOSED=true 时改为 503。
+// 故障策略：没有 D1 → 不统计、不限额；D1 出错 → 默认 fail-open 并大声记日志，
+// QUOTA_FAIL_CLOSED=true 时 503。账本尚未回填完时，净新增写入一律 503
+//（删除和缩小照常），除非显式设 QUOTA_ALLOW_UNINITIALIZED=true。
 
 import { INTERNAL_PREFIX, FOLDER_MARKER, isInternalPath, isThumbnailKey } from "./auth";
+import { rawEtagOf } from "./etag";
 
 export const OWNER_META = "fd-owner";
 export const FREE_TIER_BYTES = 10_000_000_000; // R2 免费额度 10 GB-月（十进制）
 export const DEFAULT_SITE_QUOTA = 9_000_000_000; // 默认全站上限：留 1 GB 余量
-export const SINGLE_TTL = 30 * 60; // 单次写入的预留有效期（秒）
-export const MULTIPART_TTL = 24 * 3600; // 分片上传的预留有效期（每传一片续期）
-export const STAGING_MAX_AGE = 24 * 3600; // 对账时清理超过此时长的 DAV 暂存对象
-const SCAN_MAX_PAGES = 20; // 与目录列表/DAV 的 2 万对象上限一致
+export const STAGING_PREFIX = INTERNAL_PREFIX + "staging/";
+
+const PUT_TTL = 10 * 60; // 单次写入预留的有效期；请求存活期间由心跳续期
+const PUT_MAX_AGE = 6 * 3600; // 心跳续期的绝对期限
+const MP_CREATE_TTL = 3600; // 分片上传：还没收到任何分片时
+export const MULTIPART_TTL = 24 * 3600; // 收到分片后，每片续期
+const MP_MAX_AGE = 7 * 24 * 3600; // 分片上传的绝对期限
+const SWEEP_GRACE = 3600; // 顺手清理只处理过期超过 1 小时的分片上传（管理员 sweep 无宽限）
+const SCAN_PAGES_PER_CALL = 20; // 管理员对账单次请求最多扫描的页数（可用 cursor 续扫）
+const MAX_PENDING_UPLOADS = 20; // 每账户同时进行中的分片上传上限
 
 const DDL = [
+  `CREATE TABLE IF NOT EXISTS usage_objects (
+    key     TEXT PRIMARY KEY,
+    owner   TEXT NOT NULL,
+    top     TEXT NOT NULL,
+    bytes   INTEGER NOT NULL,
+    files   INTEGER NOT NULL,
+    present INTEGER NOT NULL DEFAULT 1 -- 0 = 回填期间的"已删除"占位
+  )`,
   `CREATE TABLE IF NOT EXISTS usage_counters (
     scope TEXT NOT NULL,           -- 'owner' | 'top' | 'site'
-    k     TEXT NOT NULL,           -- 用户名 / 顶层目录名 / ''
+    k     TEXT NOT NULL,
     bytes INTEGER NOT NULL DEFAULT 0,
     files INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scope, k)
   )`,
   `CREATE TABLE IF NOT EXISTS usage_reservations (
-    id           TEXT PRIMARY KEY,
-    owner        TEXT NOT NULL,
-    rkey         TEXT NOT NULL,
-    kind         TEXT NOT NULL,    -- 'put' | 'mp'
-    bytes        INTEGER NOT NULL, -- 已预留（毛）字节
-    credit_owner INTEGER NOT NULL DEFAULT 0, -- 覆盖时归还给账户的旧文件大小
+    id       TEXT PRIMARY KEY,
+    owner    TEXT NOT NULL,
+    rkey     TEXT NOT NULL,
+    kind     TEXT NOT NULL,        -- 'put' | 'mp' | 'stage'
+    bytes    INTEGER NOT NULL,
+    credit_owner INTEGER NOT NULL DEFAULT 0, -- 目录复制覆盖旧目标时的抵扣
     credit_site  INTEGER NOT NULL DEFAULT 0,
-    received     INTEGER NOT NULL DEFAULT 0, -- 分片：已收到的字节
-    expires      INTEGER NOT NULL
+    declared INTEGER NOT NULL DEFAULT 0,     -- 分片：客户端声明的总大小
+    created  INTEGER NOT NULL,
+    expires  INTEGER NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_usage_res_owner ON usage_reservations (owner, expires)`,
-  `CREATE TABLE IF NOT EXISTS usage_quotas (
-    owner TEXT PRIMARY KEY,
-    bytes INTEGER NOT NULL
+  `CREATE INDEX IF NOT EXISTS idx_usage_res_key ON usage_reservations (rkey)`,
+  `CREATE INDEX IF NOT EXISTS idx_usage_res_exp ON usage_reservations (kind, expires)`,
+  `CREATE TABLE IF NOT EXISTS usage_parts (
+    id   TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (id, part)
   )`,
-  `CREATE TABLE IF NOT EXISTS usage_meta (
-    k TEXT PRIMARY KEY,
-    v TEXT NOT NULL
-  )`,
+  `CREATE TABLE IF NOT EXISTS usage_quotas (owner TEXT PRIMARY KEY, bytes INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
 ];
 
 const tableReady = new WeakMap<object, Promise<void>>();
@@ -96,53 +110,68 @@ export function parseSize(v: unknown): number | null | undefined {
   return Math.floor(parseFloat(m[1]) * (mult[m[2] || "b"] || 1));
 }
 
+const intEnv = (v: unknown, dflt: number, min: number): number => {
+  const s = String(v ?? "").trim();
+  return /^\d+$/.test(s) ? Math.max(min, parseInt(s, 10)) : dflt;
+};
+
 export interface QuotaConfig {
   site: number | null; // null = 不限
   userDefault: number | null;
   adminExempt: boolean;
   failClosed: boolean;
+  allowUninitialized: boolean;
+  maxPending: number;
+  // 以下为运维/测试调节项
+  backfillPages: number;
+  backfillPageSize: number;
+  stagingMaxAge: number;
+  heartbeat: number;
 }
 
 export function quotaConfig(env: any): QuotaConfig {
   const site = parseSize(env?.QUOTA_SITE_BYTES);
   const user = parseSize(env?.QUOTA_USER_BYTES);
+  const on = (v: unknown) => String(v ?? "").toLowerCase() === "true";
   return {
     site: site === undefined ? DEFAULT_SITE_QUOTA : site,
     userDefault: user === undefined ? null : user,
     adminExempt: String(env?.QUOTA_ADMIN_EXEMPT ?? "true").toLowerCase() !== "false",
-    failClosed: String(env?.QUOTA_FAIL_CLOSED ?? "").toLowerCase() === "true",
+    failClosed: on(env?.QUOTA_FAIL_CLOSED),
+    allowUninitialized: on(env?.QUOTA_ALLOW_UNINITIALIZED),
+    maxPending: intEnv(env?.QUOTA_MAX_PENDING_UPLOADS, MAX_PENDING_UPLOADS, 1),
+    backfillPages: intEnv(env?.QUOTA_BACKFILL_PAGES, 5, 1),
+    backfillPageSize: Math.min(1000, intEnv(env?.QUOTA_BACKFILL_PAGE_SIZE, 1000, 1)),
+    stagingMaxAge: intEnv(env?.QUOTA_STAGING_MAX_AGE, 24 * 3600, 0),
+    heartbeat: intEnv(env?.QUOTA_HEARTBEAT_SECONDS, 60, 1),
   };
 }
 
-// ---------------------------------------------------------------------------
-// 对象分类 / 归属
-// ---------------------------------------------------------------------------
-
-export interface Entry {
-  key: string;
-  size: number;
-  owner: string;
+// Content-Length 严格解析：没有该头 → null；负数/小数/重复/非数字/超出安全整数 → NaN
+export function parseContentLength(headers: Headers): number | null {
+  const v = headers.get("content-length");
+  if (v === null) return null;
+  if (!/^\d+$/.test(v)) return NaN;
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : NaN;
 }
 
-export function entryOf(obj: any): Entry {
-  const o = obj?.customMetadata?.[OWNER_META];
-  return { key: obj.key, size: Number(obj.size) || 0, owner: typeof o === "string" ? o : "" };
-}
+// ---------------------------------------------------------------------------
+// 对象分类
+// ---------------------------------------------------------------------------
 
-// 计数器统计的对象：用户文件 + 缩略图；不含目录标记和其它内部对象
-export function isTracked(key: string): boolean {
-  if (isInternalPath(key)) return isThumbnailKey(key);
-  return key.split("/").pop() !== FOLDER_MARKER;
+export const isMarkerKey = (key: string) => key.split("/").pop() === FOLDER_MARKER;
+
+// 该对象是否计入账本
+export function isCounted(key: string): boolean {
+  if (isInternalPath(key)) return isThumbnailKey(key) || key.startsWith(STAGING_PREFIX);
+  return true;
 }
 
 export function topOf(key: string): string {
   if (isInternalPath(key)) return INTERNAL_PREFIX.slice(0, -1);
   const i = key.indexOf("/");
   return i < 0 ? "" : key.slice(0, i);
-}
-
-export function withOwner(meta: Record<string, string> | undefined, owner: string): Record<string, string> {
-  return { ...(meta || {}), [OWNER_META]: owner };
 }
 
 // 对外隐藏 fd-owner（目录列表会把 customMetadata 原样给读者，不能泄露账户名）
@@ -152,76 +181,226 @@ export function publicMeta(meta: any): any {
   return rest;
 }
 
+interface Row { k: string; o: string; t: string; b: number; f: number; p: number }
+
+function rowOf(key: string, obj: any | null): Row {
+  if (!obj) return { k: key, o: "", t: topOf(key), b: 0, f: 0, p: 0 };
+  const o = obj.customMetadata?.[OWNER_META];
+  const size = Number(obj.size) || 0;
+  return { k: key, o: typeof o === "string" ? o : "", t: topOf(key), b: size, f: isMarkerKey(key) && size === 0 ? 0 : 1, p: 1 };
+}
+
 // ---------------------------------------------------------------------------
-// 计数器增量
+// 账本写入（全部用 json_each，语句条数与 key 数无关）
 // ---------------------------------------------------------------------------
 
-export class Deltas {
-  private m = new Map<string, { scope: string; k: string; bytes: number; files: number }>();
-  private bump(scope: string, k: string, bytes: number, files: number) {
-    const id = scope + "\u0000" + k;
-    const cur = this.m.get(id) || { scope, k, bytes: 0, files: 0 };
-    cur.bytes += bytes;
-    cur.files += files;
-    this.m.set(id, cur);
+const KEYS = `(SELECT json_extract(value, '$.k') FROM json_each(?1))`;
+const COL = (c: string) => `json_extract(value, '$.${c}')`;
+const INSERT_ROWS = `INSERT OR IGNORE INTO usage_objects (key, owner, top, bytes, files, present)
+  SELECT ${COL("k")}, ${COL("o")}, ${COL("t")}, ${COL("b")}, ${COL("f")}, ?2 FROM json_each(?1)`;
+
+// 把账本里选中行的合计（按 sign）记到计数器上
+function contrib(db: any, where: string, sign: 1 | -1, args: any[]): any[] {
+  const tail = ` ON CONFLICT(scope, k) DO UPDATE SET bytes = bytes + excluded.bytes, files = files + excluded.files`;
+  const one = (scope: string, k: string, group: string) =>
+    db
+      .prepare(
+        `INSERT INTO usage_counters (scope, k, bytes, files)
+         SELECT '${scope}', ${k}, ${sign} * SUM(bytes), ${sign} * SUM(files) FROM usage_objects WHERE ${where} GROUP BY ${group}${tail}`
+      )
+      .bind(...args);
+  return [one("owner", "owner", "owner"), one("top", "top", "top"), one("site", "''", "present")];
+}
+
+const NOT_READY = `NOT EXISTS (SELECT 1 FROM usage_meta WHERE k = 'ledger_ready')`;
+
+// 用给定的现状覆盖账本里这些 key。extra：同一事务里要执行的语句（删预留等）。
+async function applyRows(db: any, rows: Row[], extra: any[] = []): Promise<void> {
+  const counted = rows.filter((r) => isCounted(r.k));
+  const stmts: any[] = [];
+  if (counted.length) {
+    const all = JSON.stringify(counted);
+    const present = JSON.stringify(counted.filter((r) => r.p === 1));
+    const gone = JSON.stringify(counted.filter((r) => r.p === 0));
+    stmts.push(...contrib(db, `present = 1 AND key IN ${KEYS}`, -1, [all]));
+    stmts.push(db.prepare(`DELETE FROM usage_objects WHERE key IN ${KEYS}`).bind(all));
+    stmts.push(db.prepare(INSERT_ROWS).bind(present, 1));
+    stmts.push(...contrib(db, `present = 1 AND key IN ${KEYS}`, 1, [all]));
+    // 回填期间的删除要留占位，免得回填用删除前的列表把它插回来
+    stmts.push(db.prepare(`${INSERT_ROWS.replace("FROM json_each(?1)", `FROM json_each(?1) WHERE ${NOT_READY}`)}`).bind(gone, 0));
   }
-  add(e: Entry, sign: 1 | -1 = 1): this {
-    if (!isTracked(e.key)) return this;
-    this.bump("owner", e.owner, sign * e.size, sign);
-    this.bump("top", topOf(e.key), sign * e.size, sign);
-    this.bump("site", "", sign * e.size, sign);
-    return this;
+  stmts.push(...extra);
+  if (stmts.length) await db.batch(stmts);
+}
+
+// R2 按 UTF-8 字节序排列 key（和按码点比较一致，和 JS 默认的 UTF-16 序不同）
+function keyCmp(a: string, b: string): number {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < x.length && i < y.length; i++) {
+    const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
+    if (d) return d;
   }
-  sub(e: Entry): this {
-    return this.add(e, -1);
+  return x.length - y.length;
+}
+
+// 读 R2 现状。少量 key 逐个 head；多个（已按 keyCmp 排序的）key 只列它们所在的区间。
+async function currentRows(bucket: any, keys: string[]): Promise<Row[]> {
+  if (keys.length <= 8) return await Promise.all(keys.map(async (k) => rowOf(k, await bucket.head(k))));
+  let prefix = keys[0];
+  for (const k of keys) while (!k.startsWith(prefix)) prefix = prefix.slice(0, -1);
+  const want = new Set(keys);
+  const last = keys[keys.length - 1];
+  const found = new Map<string, any>();
+  let cursor: string | undefined;
+  for (;;) {
+    const before = Array.from(keys[0]).slice(0, -1).join("");
+    const list: any = await bucket.list({ prefix, cursor, startAfter: cursor ? undefined : before || undefined, include: ["customMetadata"] });
+    for (const o of list.objects || []) if (want.has(o.key)) found.set(o.key, o);
+    const tail = list.objects?.length ? list.objects[list.objects.length - 1].key : null;
+    if (!list.truncated || (tail !== null && keyCmp(tail, last) >= 0)) break;
+    cursor = list.cursor;
   }
-  get size() {
-    return this.m.size;
-  }
-  statements(db: any): any[] {
-    return [...this.m.values()]
-      .filter((d) => d.bytes !== 0 || d.files !== 0)
-      .map((d) =>
-        db
-          .prepare(
-            `INSERT INTO usage_counters (scope, k, bytes, files) VALUES (?1, ?2, MAX(?3, 0), MAX(?4, 0))
-             ON CONFLICT(scope, k) DO UPDATE SET bytes = MAX(bytes + ?3, 0), files = MAX(files + ?4, 0)`
-          )
-          .bind(d.scope, d.k, d.bytes, d.files)
-      );
+  return keys.map((k) => rowOf(k, found.get(k) || null));
+}
+
+async function markDirtyDb(db: any): Promise<void> {
+  try {
+    await db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('dirty', ?1)").bind(String(nowSec())).run();
+  } catch {}
+}
+
+export interface Held { id: string; key: string }
+
+const releaseStmts = (db: any, held: Held[]): any[] =>
+  held.flatMap((h) => [
+    db.prepare("DELETE FROM usage_reservations WHERE id = ?1 AND rkey = ?2").bind(h.id, h.key),
+    db.prepare("DELETE FROM usage_parts WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)").bind(h.id),
+  ]);
+
+// 把账本同步到 R2 现状，并（在同一事务里）删掉 done 里的预留。
+// 写完再读一次 R2，变了就重做——见文件头。返回 false = 没同步成（预留保留）。
+export async function syncKeys(bucket: any, db: any, keys: string[], done: Held[] = []): Promise<boolean> {
+  try {
+    await ensureUsageTables(db);
+    const uniq = [...new Set(keys)].filter(isCounted).sort(keyCmp);
+    if (!uniq.length) {
+      if (done.length) await db.batch(releaseStmts(db, done));
+      return true;
+    }
+    for (let i = 0; i < uniq.length; i += 500) {
+      const chunk = uniq.slice(i, i + 500);
+      const last = i + 500 >= uniq.length;
+      let rows = await currentRows(bucket, chunk);
+      for (let attempt = 0; ; attempt++) {
+        await applyRows(db, rows, last ? releaseStmts(db, done) : []);
+        const again = await currentRows(bucket, chunk);
+        if (JSON.stringify(again) === JSON.stringify(rows)) break;
+        rows = again;
+        if (attempt >= 6) { await applyRows(db, rows); await markDirtyDb(db); break; }
+      }
+    }
+    return true;
+  } catch (e) {
+    console.error("[usage] 更新账本失败（运行对账扫描修正）：", e);
+    await markDirtyDb(db);
+    return false;
   }
 }
 
-const EPOCH_SQL = `INSERT INTO usage_meta (k, v) VALUES ('epoch', '1')
-  ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)`;
+// ---------------------------------------------------------------------------
+// 回填（分页、可续传）
+// ---------------------------------------------------------------------------
+
+const readyMemo = new WeakSet<object>();
+
+async function metaGet(db: any, k: string): Promise<string | null> {
+  const r: any = await db.prepare("SELECT v FROM usage_meta WHERE k = ?1").bind(k).first();
+  return r ? r.v : null;
+}
+
+async function insertMissing(db: any, rows: Row[], extra: any[]): Promise<void> {
+  const json = JSON.stringify(rows.filter((r) => isCounted(r.k)));
+  await db.batch([
+    db.prepare(INSERT_ROWS).bind(json, 2), // 2 = 本次新插入、尚未计数
+    ...contrib(db, "present = 2", 1, []),
+    db.prepare("UPDATE usage_objects SET present = 1 WHERE present = 2"),
+    ...extra,
+  ]);
+}
+
+// 返回账本是否可用。每个请求最多推进 backfillPages 页。
+export async function ensureLedger(env: any, bucket: any, db: any): Promise<boolean> {
+  if (readyMemo.has(db)) return true;
+  try {
+    await ensureUsageTables(db);
+    const cfg = quotaConfig(env);
+    for (let wait = 0; ; wait++) {
+      if ((await metaGet(db, "ledger_ready")) === "1") { readyMemo.add(db); return true; }
+      const now = nowSec();
+      const lease = await db
+        .prepare(`INSERT INTO usage_meta (k, v) VALUES ('backfill_lease', ?1)
+          ON CONFLICT(k) DO UPDATE SET v = ?1 WHERE CAST(v AS INTEGER) < ?1 - 60`)
+        .bind(String(now))
+        .run();
+      if (lease.meta?.changes === 1) break;
+      if (wait >= 30) return false; // 别的请求在回填：最多等约 3 秒
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    try {
+      let cursor = (await metaGet(db, "backfill_cursor")) || undefined;
+      for (let page = 0; page < cfg.backfillPages; page++) {
+        const list: any = await bucket.list({ cursor, limit: cfg.backfillPageSize, include: ["customMetadata"] });
+        const rows = (list.objects || []).map((o: any) => rowOf(o.key, o));
+        const done = !list.truncated;
+        const extra = done
+          ? [
+              db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('ledger_ready', '1')"),
+              db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('last_reconcile', ?1)").bind(String(nowSec())),
+              db.prepare("DELETE FROM usage_meta WHERE k = 'backfill_cursor'"),
+              db.prepare("DELETE FROM usage_objects WHERE present = 0"),
+            ]
+          : [db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('backfill_cursor', ?1)").bind(list.cursor)];
+        await insertMissing(db, rows, extra);
+        if (done) { readyMemo.add(db); return true; }
+        cursor = list.cursor;
+      }
+      return false;
+    } finally {
+      await db.prepare("DELETE FROM usage_meta WHERE k = 'backfill_lease'").run();
+    }
+  } catch (e) {
+    console.error("[usage] 回填失败：", e);
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 上下文 / 预留
 // ---------------------------------------------------------------------------
 
 export interface Acct {
-  env: any;
   db: any;
+  bucket: any;
   owner: string;
   exempt: boolean; // 账户配额豁免（管理员）
+  ready: boolean; // 账本是否回填完成
   cfg: QuotaConfig;
-}
-
-// 没有 D1 绑定时返回 null（不统计、不限额）
-export function acctFor(env: any, user: { username: string; isAdmin?: boolean } | null): Acct | null {
-  const db = usageDb(env);
-  if (!db || !user) return null;
-  const cfg = quotaConfig(env);
-  return { env, db, owner: user.username, exempt: !!user.isAdmin && cfg.adminExempt, cfg };
 }
 
 export interface Refusal {
   ok: false;
-  status: 507 | 503;
-  body: { error: string; code: "quota_exceeded" | "accounting_unavailable"; scope?: "user" | "site"; used?: number; limit?: number; needed?: number };
+  status: 429 | 507 | 503;
+  body: {
+    error: string;
+    code: "quota_exceeded" | "accounting_unavailable" | "accounting_initializing" | "too_many_uploads";
+    scope?: "user" | "site";
+    used?: number;
+    limit?: number;
+    needed?: number;
+  };
 }
 export type Reserved = { ok: true; id: string | null };
-// 类型守卫：tsconfig 没开 strict，字面量判别联合不会自动收窄，用显式守卫
+// 类型守卫：tsconfig 没开 strict，字面量判别联合不会自动收窄
 export function isRefusal(x: { ok: boolean }): x is Refusal {
   return x.ok === false;
 }
@@ -242,171 +421,131 @@ function degraded(a: Acct, e: unknown, what: string): Reserved | Refusal {
   return { ok: true, id: null };
 }
 
-// 限额表达式（NULL = 不限）：账户配额 = 豁免? NULL : 个别设置 ?? 默认值
-const OWNER_LIMIT = `(CASE WHEN ?10 = 1 THEN NULL ELSE COALESCE((SELECT bytes FROM usage_quotas WHERE owner = ?2), ?11) END)`;
-const OWNER_USED = `(COALESCE((SELECT bytes FROM usage_counters WHERE scope = 'owner' AND k = ?2), 0)
-  + COALESCE((SELECT SUM(MAX(r.bytes - r.credit_owner, 0)) FROM usage_reservations r WHERE r.owner = ?2 AND r.expires > ?9), 0))`;
-const SITE_USED = `(COALESCE((SELECT bytes FROM usage_counters WHERE scope = 'site' AND k = ''), 0)
-  + COALESCE((SELECT SUM(MAX(r.bytes - r.credit_site, 0)) FROM usage_reservations r WHERE r.expires > ?9), 0))`;
+// ?1 id ?2 owner ?3 rkey ?4 bytes ?5 expires ?6 now ?7 exempt ?8 userDefault
+// ?9 siteLimit ?10 kind ?11 账本可用 ?12 分片并发上限 ?13 declared ?14 credit_owner ?15 credit_site
+function reserveSql(fromParts: boolean): string {
+  const B = fromParts
+    ? `MAX(COALESCE((SELECT declared FROM usage_reservations WHERE id = ?1), 0), (SELECT COALESCE(SUM(size), 0) FROM usage_parts WHERE id = ?1))`
+    : `?4`;
+  const active = `r.expires > ?6 AND r.id <> ?1`;
+  // 一个 scope 的"增量 ≤ 0 或 放得下"
+  const fits = (mine: string, objOwner: string, credit: string, newCredit: string, counter: string, limit: string) => {
+    const L = (keyExpr: string) => `COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = ${keyExpr} AND o.present = 1${objOwner}), 0)`;
+    const others = `COALESCE((SELECT SUM(MAX(r.bytes - r.${credit}, 0)) FROM usage_reservations r WHERE r.rkey = ?3 AND ${active}${mine}), 0)`;
+    const delta = `(MAX(${others} + MAX(${B} - ${newCredit}, 0) - ${L("?3")}, 0) - MAX(${others} - ${L("?3")}, 0))`;
+    const used = `(COALESCE((SELECT bytes FROM usage_counters WHERE ${counter}), 0)
+      + COALESCE((SELECT SUM(MAX(g.b - ${L("g.rkey")}, 0)) FROM (SELECT r.rkey, SUM(MAX(r.bytes - r.${credit}, 0)) AS b
+          FROM usage_reservations r WHERE ${active}${mine} GROUP BY r.rkey) g), 0))`;
+    return `(${delta} <= 0 OR ${limit} IS NULL OR (?11 = 1 AND ${used} + ${delta} <= ${limit}))`;
+  };
+  const userLimit = `(CASE WHEN ?7 = 1 THEN NULL ELSE COALESCE((SELECT bytes FROM usage_quotas WHERE owner = ?2), ?8) END)`;
+  return `INSERT INTO usage_reservations (id, owner, rkey, kind, bytes, credit_owner, credit_site, declared, created, expires)
+    SELECT ?1, ?2, ?3, ?10, ${B}, ?14, ?15, ?13, ?6, ?5
+    WHERE ${fits(" AND r.owner = ?2", " AND o.owner = ?2", "credit_owner", "?14", "scope = 'owner' AND k = ?2", userLimit)}
+      AND ${fits("", "", "credit_site", "?15", "scope = 'site' AND k = ''", "?9")}
+      AND (?10 <> 'mp' OR EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)
+           OR (SELECT COUNT(*) FROM usage_reservations r WHERE r.owner = ?2 AND r.kind = 'mp' AND ${active}) < ?12)
+    ON CONFLICT(id) DO UPDATE SET bytes = excluded.bytes, expires = excluded.expires,
+        credit_owner = excluded.credit_owner, credit_site = excluded.credit_site
+      WHERE usage_reservations.owner = excluded.owner AND usage_reservations.rkey = excluded.rkey`;
+}
 
-// 新建预留：一条语句同时检查账户配额和全站上限。净增量为 0（含缩小/等大覆盖）
-// 的写入永远放行——超额的账户仍然可以缩小或替换自己的文件。
-const INSERT_SQL = `INSERT INTO usage_reservations (id, owner, rkey, kind, bytes, credit_owner, credit_site, received, expires)
-  SELECT ?1, ?2, ?3, ?13, ?4, ?5, ?6, ?7, ?8
-  WHERE (MAX(?4 - ?5, 0) = 0 OR ${OWNER_LIMIT} IS NULL OR ${OWNER_USED} + MAX(?4 - ?5, 0) <= ${OWNER_LIMIT})
-    AND (MAX(?4 - ?6, 0) = 0 OR ?12 IS NULL OR ${SITE_USED} + MAX(?4 - ?6, 0) <= ?12)`;
+export interface ReserveParams {
+  id: string;
+  key: string;
+  bytes: number;
+  kind: "put" | "mp" | "stage";
+  ttl: number;
+  declared?: number;
+  creditOwner?: number;
+  creditSite?: number;
+  fromParts?: boolean; // 分片：按已记录分片合计（不低于声明值）
+}
 
-export async function reserve(
-  a: Acct,
-  p: { id?: string; key: string; bytes: number; creditOwner?: number; creditSite?: number; kind?: "put" | "mp"; ttl?: number; received?: number }
-): Promise<Reserved | Refusal> {
-  const id = p.id || crypto.randomUUID();
-  const bytes = Math.max(0, Math.floor(p.bytes));
-  const creditOwner = p.creditOwner || 0;
-  const creditSite = p.creditSite || 0;
+function reserveStmt(a: Acct, p: ReserveParams): any {
   const now = nowSec();
+  const stage = p.kind === "stage"; // 暂存副本：只受全站上限约束
+  const owner = stage ? "" : a.owner;
+  const unlimited = a.cfg.allowUninitialized ? 1 : 0;
+  return a.db
+    .prepare(reserveSql(!!p.fromParts))
+    .bind(p.id, owner, p.key, Math.max(0, Math.floor(p.bytes)), now + p.ttl, now, stage || a.exempt ? 1 : 0, a.cfg.userDefault,
+      a.cfg.site, p.kind, a.ready || unlimited ? 1 : 0, a.cfg.maxPending, p.declared || 0, p.creditOwner || 0, p.creditSite || 0);
+}
+
+// 仅用于生成拒绝信息（非原子的诊断查询，不影响判定结果）
+async function explain(a: Acct, p: ReserveParams): Promise<Refusal> {
+  const one = async (sql: string, ...args: any[]) => ((await a.db.prepare(sql).bind(...args).first()) as any)?.v ?? 0;
+  const now = nowSec();
+  const needed = Math.max(0, p.bytes - (p.creditOwner || 0));
+  if (!a.ready && !a.cfg.allowUninitialized) {
+    return { ok: false, status: 503, body: { error: "用量统计正在初始化，暂时不能新增内容（删除和缩小不受影响），请稍后重试", code: "accounting_initializing" } };
+  }
+  if (p.kind === "mp") {
+    const n = await one("SELECT COUNT(*) AS v FROM usage_reservations WHERE owner = ?1 AND kind = 'mp' AND expires > ?2 AND id <> ?3", a.owner, now, p.id);
+    if (n >= a.cfg.maxPending) return { ok: false, status: 429, body: { error: "同时进行中的分片上传过多，请稍后重试", code: "too_many_uploads" } };
+  }
+  const limit = a.exempt || p.kind === "stage" ? null : await quotaFor(a, a.owner);
+  if (limit !== null) {
+    const used =
+      (await one("SELECT bytes AS v FROM usage_counters WHERE scope = 'owner' AND k = ?1", a.owner)) +
+      (await one("SELECT COALESCE(SUM(bytes), 0) AS v FROM usage_reservations WHERE owner = ?1 AND expires > ?2 AND id <> ?3", a.owner, now, p.id));
+    if (used + needed > limit) {
+      return {
+        ok: false, status: 507,
+        body: { error: `存储配额不足：账户已用 ${fmt(used)} / 配额 ${fmt(limit)}，本次需要 ${fmt(needed)}`, code: "quota_exceeded", scope: "user", used, limit, needed },
+      };
+    }
+  }
+  // 全站口径不向任何调用方透露合计数字
+  return { ok: false, status: 507, body: { error: "全站存储空间不足，请联系管理员", code: "quota_exceeded", scope: "site", needed } };
+}
+
+export async function reserve(a: Acct, p: ReserveParams): Promise<Reserved | Refusal> {
   try {
-    await ensureUsageTables(a.db);
-    const res = await a.db
-      .prepare(INSERT_SQL)
-      .bind(id, a.owner, p.key, bytes, creditOwner, creditSite, p.received || 0, now + (p.ttl || SINGLE_TTL), now, a.exempt ? 1 : 0, a.cfg.userDefault, a.cfg.site, p.kind || "put")
-      .run();
-    if (res.meta && res.meta.changes === 1) return { ok: true, id };
-    return await explainRefusal(a, Math.max(bytes - creditOwner, 0), Math.max(bytes - creditSite, 0));
+    const res = await reserveStmt(a, p).run();
+    if (res.meta && res.meta.changes === 1) return { ok: true, id: p.id };
+    return await explain(a, p);
   } catch (e) {
     return degraded(a, e, "预留配额");
   }
 }
 
-// 仅用于生成拒绝信息（非原子的诊断查询，不影响判定结果）
-async function explainRefusal(a: Acct, needOwner: number, needSite: number): Promise<Refusal> {
-  const now = nowSec();
-  const one = async (sql: string, ...args: any[]) => ((await a.db.prepare(sql).bind(...args).first()) as any)?.v ?? 0;
-  const ownerUsed =
-    (await one("SELECT bytes AS v FROM usage_counters WHERE scope = 'owner' AND k = ?1", a.owner)) +
-    (await one("SELECT COALESCE(SUM(MAX(bytes - credit_owner, 0)), 0) AS v FROM usage_reservations WHERE owner = ?1 AND expires > ?2", a.owner, now));
-  const siteUsed =
-    (await one("SELECT bytes AS v FROM usage_counters WHERE scope = 'site' AND k = ''")) +
-    (await one("SELECT COALESCE(SUM(MAX(bytes - credit_site, 0)), 0) AS v FROM usage_reservations WHERE expires > ?1", now));
-  const ownerLimit = a.exempt ? null : await quotaFor(a, a.owner);
-  if (needOwner > 0 && ownerLimit !== null && ownerUsed + needOwner > ownerLimit) {
-    return {
-      ok: false,
-      status: 507,
-      body: {
-        error: `存储配额不足：账户已用 ${fmt(ownerUsed)} / 配额 ${fmt(ownerLimit)}，本次需要 ${fmt(needOwner)}`,
-        code: "quota_exceeded", scope: "user", used: ownerUsed, limit: ownerLimit, needed: needOwner,
-      },
-    };
-  }
-  return {
-    ok: false,
-    status: 507,
-    body: {
-      error: `全站存储已达上限：已用 ${fmt(siteUsed)} / 上限 ${fmt(a.cfg.site ?? 0)}，本次需要 ${fmt(needSite)}`,
-      code: "quota_exceeded", scope: "site", used: siteUsed, limit: a.cfg.site ?? 0, needed: needSite,
-    },
-  };
-}
-
-// 分片上传：又收到一片 partBytes 字节。超出已预留部分时按增量再预留（同样原子检查）。
-// 返回 ok:false 表示额度不够（调用方应中止上传）；预留不存在（过期被清）时重建。
-export async function growReservation(a: Acct, id: string, key: string, partBytes: number): Promise<Reserved | Refusal> {
-  const now = nowSec();
+// 提交前确认预留仍然有效；过期了就重新原子申请（放不下则拒绝）。
+export async function confirm(a: Acct, p: ReserveParams): Promise<Reserved | Refusal> {
   try {
-    await ensureUsageTables(a.db);
-    const NEW_O = `MAX(received + ?2 - credit_owner, 0)`;
-    const OLD_O = `MAX(bytes - credit_owner, 0)`;
-    const NEW_S = `MAX(received + ?2 - credit_site, 0)`;
-    const OLD_S = `MAX(bytes - credit_site, 0)`;
-    const sql = `UPDATE usage_reservations SET received = received + ?2, bytes = MAX(bytes, received + ?2), expires = ?3
-      WHERE id = ?1 AND owner = ?4 AND (
-        received + ?2 <= bytes
-        OR (
-          (${NEW_O} - ${OLD_O} <= 0 OR (CASE WHEN ?6 = 1 THEN NULL ELSE COALESCE((SELECT bytes FROM usage_quotas WHERE owner = ?4), ?7) END) IS NULL
-            OR (COALESCE((SELECT bytes FROM usage_counters WHERE scope = 'owner' AND k = ?4), 0)
-                + COALESCE((SELECT SUM(MAX(r.bytes - r.credit_owner, 0)) FROM usage_reservations r WHERE r.owner = ?4 AND r.expires > ?5), 0)
-                + (${NEW_O} - ${OLD_O})) <= (CASE WHEN ?6 = 1 THEN NULL ELSE COALESCE((SELECT bytes FROM usage_quotas WHERE owner = ?4), ?7) END))
-          AND (${NEW_S} - ${OLD_S} <= 0 OR ?8 IS NULL
-            OR (COALESCE((SELECT bytes FROM usage_counters WHERE scope = 'site' AND k = ''), 0)
-                + COALESCE((SELECT SUM(MAX(r.bytes - r.credit_site, 0)) FROM usage_reservations r WHERE r.expires > ?5), 0)
-                + (${NEW_S} - ${OLD_S})) <= ?8)
-        )
-      )`;
-    const res = await a.db.prepare(sql).bind(id, partBytes, now + MULTIPART_TTL, a.owner, now, a.exempt ? 1 : 0, a.cfg.userDefault, a.cfg.site).run();
-    if (res.meta && res.meta.changes === 1) return { ok: true, id };
-    const exists = await a.db.prepare("SELECT 1 AS x FROM usage_reservations WHERE id = ?1 AND owner = ?2").bind(id, a.owner).first();
-    if (!exists) {
-      // 预留已过期并被清理：按本片大小重建（此前的分片已在上一次预留里记过）
-      return await reserve(a, { id, key, bytes: partBytes, kind: "mp", ttl: MULTIPART_TTL, received: partBytes });
-    }
-    return await explainRefusal(a, partBytes, partBytes);
+    const res = await a.db
+      .prepare("UPDATE usage_reservations SET expires = ?2 WHERE id = ?1 AND expires > ?3 AND rkey = ?4")
+      .bind(p.id, nowSec() + p.ttl, nowSec(), p.key)
+      .run();
+    if (res.meta && res.meta.changes === 1) return { ok: true, id: p.id };
   } catch (e) {
-    return degraded(a, e, "分片配额预留");
+    return degraded(a, e, "确认配额预留");
   }
+  return reserve(a, p);
 }
 
-export async function release(a: Acct, id: string | null): Promise<void> {
-  if (!id) return;
+// 请求存活期间给预留续期（有绝对期限）。返回停止函数。
+export function heartbeat(a: Acct, held: (Held | null)[]): () => void {
+  const list = held.filter(Boolean) as Held[];
+  if (!list.length) return () => {};
+  const timer = setInterval(() => {
+    const now = nowSec();
+    for (const h of list) {
+      a.db.prepare("UPDATE usage_reservations SET expires = ?2 WHERE id = ?1 AND expires > ?3 AND created > ?4")
+        .bind(h.id, now + PUT_TTL, now, now - PUT_MAX_AGE).run().catch(() => {});
+    }
+  }, a.cfg.heartbeat * 1000);
+  return () => clearInterval(timer);
+}
+
+export async function release(a: Acct, held: Held | null): Promise<void> {
+  if (!held) return;
   try {
-    await a.db.prepare("DELETE FROM usage_reservations WHERE id = ?1").bind(id).run();
+    await a.db.batch(releaseStmts(a.db, [held]));
   } catch (e) {
     console.error("[usage] 释放预留失败（到期后自动失效）：", e);
   }
-}
-
-// R2 操作成功后：删预留 + 应用计数器增量（一个事务）。失败只记日志——计数器会漂移，
-// 对账扫描负责修正。
-export async function commit(a: Acct, id: string | null, deltas: Deltas): Promise<void> {
-  try {
-    await ensureUsageTables(a.db);
-    const stmts: any[] = [];
-    if (id) stmts.push(a.db.prepare("DELETE FROM usage_reservations WHERE id = ?1").bind(id));
-    stmts.push(...deltas.statements(a.db));
-    stmts.push(a.db.prepare(EPOCH_SQL));
-    await a.db.batch(stmts);
-  } catch (e) {
-    console.error("[usage] 更新计数器失败（计数器可能漂移，运行对账扫描修正）：", e);
-    try { await a.db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('dirty', ?1)").bind(String(nowSec())).run(); } catch {}
-  }
-}
-
-// 标记"计数器可能不准"（半途失败的 COPY/MOVE 等）
-export async function markDirty(a: Acct): Promise<void> {
-  try {
-    await a.db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('dirty', ?1)").bind(String(nowSec())).run();
-  } catch {}
-}
-
-// ---------------------------------------------------------------------------
-// 单对象写入的便捷封装（UI PUT、DAV PUT、离线下载、缩略图）
-// ---------------------------------------------------------------------------
-
-export interface Ticket {
-  id: string | null;
-  old: Entry | null;
-}
-
-// 写入前：预留（覆盖时扣掉旧文件）。old 为调用方已经 head 过的旧对象（null = 不存在）。
-export async function beginWrite(a: Acct, key: string, newSize: number, old: any | null): Promise<(Ticket & { ok: true }) | Refusal> {
-  const oldEntry = old ? entryOf(old) : null;
-  if (!isTracked(key)) return { ok: true, id: null, old: oldEntry };
-  const r = await reserve(a, {
-    key,
-    bytes: newSize,
-    creditOwner: oldEntry && oldEntry.owner === a.owner ? oldEntry.size : 0,
-    creditSite: oldEntry ? oldEntry.size : 0,
-  });
-  if (isRefusal(r)) return r;
-  return { ok: true, id: (r as Reserved).id, old: oldEntry };
-}
-
-// 写入成功后
-export async function finishWrite(a: Acct, t: Ticket, key: string, newSize: number): Promise<void> {
-  const d = new Deltas();
-  if (t.old) d.sub(t.old);
-  d.add({ key, size: newSize, owner: a.owner });
-  await commit(a, t.id, d);
 }
 
 export function refusalResponse(r: Refusal, extra: Record<string, string> = {}): Response {
@@ -416,11 +555,213 @@ export function refusalResponse(r: Refusal, extra: Record<string, string> = {}):
   });
 }
 
-// 删除成功后（已知被删对象的 size/owner）
-export async function recordDeletes(a: Acct, entries: Entry[]): Promise<void> {
-  const d = new Deltas();
-  for (const e of entries) d.sub(e);
-  if (d.size) await commit(a, null, d);
+// R2 条件写入：目标原来不存在 → 只允许创建；存在 → 只允许覆盖读到的那一版（原始 etag）
+export function onlyIfFor(existing: any | null): Record<string, string> {
+  return existing ? { etagMatches: rawEtagOf(existing) } : { etagDoesNotMatch: "*" };
+}
+
+// 单对象写入的完整流程（UI PUT、DAV PUT、离线下载、缩略图）。
+// doPut 返回 null = 条件不满足（并发写入输了）。
+export async function guardedPut(
+  a: Acct | null,
+  key: string,
+  size: number,
+  isCreate: boolean,
+  doPut: () => Promise<any>
+): Promise<{ refusal: Refusal } | { refusal: null; obj: any }> {
+  if (!a || !isCounted(key)) return { refusal: null, obj: await doPut() };
+  const p: ReserveParams = { id: crypto.randomUUID(), key, bytes: size, kind: "put", ttl: PUT_TTL };
+  // 账本还没回填完时先把目标本身记进去，否则"缩小覆盖"会被当成新增
+  if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
+  const r = await reserve(a, p);
+  if (isRefusal(r)) return { refusal: r };
+  const held = (r as Reserved).id ? { id: p.id, key } : null;
+  const stop = heartbeat(a, [held]);
+  let obj: any;
+  try {
+    obj = await doPut();
+  } catch (e) {
+    await syncKeys(a.bucket, a.db, [key], held ? [held] : []);
+    throw e;
+  } finally {
+    stop();
+  }
+  if (!obj) {
+    await release(a, held);
+    return { refusal: null, obj };
+  }
+  if (held) {
+    // 实际落盘比预留的大（理论上被 capStream 挡住）：按实际大小重新申请
+    const c = obj.size > p.bytes ? await reserve(a, { ...p, bytes: obj.size }) : await confirm(a, p);
+    if (isRefusal(c)) {
+      // 传输中预留失效且空间已被别人占用：新建的对象撤销；覆盖的旧内容已无法
+      // 恢复，只能保留并照实记账（见 README 的保证说明）。
+      if (isCreate) {
+        const cur = await a.bucket.head(key);
+        if (cur && rawEtagOf(cur) === rawEtagOf(obj)) await a.bucket.delete(key);
+        await syncKeys(a.bucket, a.db, [key], [held]);
+        return { refusal: c };
+      }
+      console.error("[usage] 覆盖写入期间预留失效，保留新内容，账户可能超额：", key);
+    }
+  }
+  await syncKeys(a.bucket, a.db, [key], held ? [held] : []);
+  return { refusal: null, obj };
+}
+
+// ---------------------------------------------------------------------------
+// 分片上传
+// ---------------------------------------------------------------------------
+
+export const mpId = (uploadId: string) => "mp:" + uploadId;
+
+// 预留绑定"账户 + 目标 key"：别人、或用错 key 的请求不能续期/完成/释放它
+export async function uploadBoundElsewhere(a: Acct, uploadId: string, key: string): Promise<boolean> {
+  try {
+    const r: any = await a.db.prepare("SELECT owner, rkey FROM usage_reservations WHERE id = ?1").bind(mpId(uploadId)).first();
+    return !!r && (r.rkey !== key || r.owner !== a.owner);
+  } catch {
+    return false; // 记账故障：按 fail-open/closed 在后续步骤处理
+  }
+}
+
+export const isGoneUpload = (e: any) => /does not exist|NoSuchUpload|10024/i.test(String(e?.message || e));
+
+// 把请求体限制在声明的长度上：多发或少发都让写入失败，不会存进超过预留的字节
+export function capStream(body: any, length: number): any {
+  if (length === 0 || !body) return new Uint8Array(0);
+  return body.pipeThrough(new FixedLengthStream(length));
+}
+
+export async function reserveMultipart(a: Acct, uploadId: string, key: string, declared: number): Promise<Reserved | Refusal> {
+  if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
+  return reserve(a, { id: mpId(uploadId), key, bytes: declared, declared, kind: "mp", ttl: MP_CREATE_TTL });
+}
+
+async function mpExpiredForGood(a: Acct, id: string): Promise<boolean> {
+  const r: any = await a.db.prepare("SELECT created FROM usage_reservations WHERE id = ?1").bind(id).first();
+  return !!r && r.created < nowSec() - MP_MAX_AGE;
+}
+
+const tooOld: Refusal = { ok: false, status: 507, body: { error: "分片上传超过最长期限，请重新上传", code: "quota_exceeded" } };
+
+// 收到一片：记下分片大小（只增不减），并原子地按合计重新申请（过期的也要重新通过检查）。
+export async function addPart(a: Acct, uploadId: string, key: string, part: number, size: number): Promise<Reserved | Refusal> {
+  const id = mpId(uploadId);
+  try {
+    if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
+    if (await mpExpiredForGood(a, id)) return tooOld;
+    const before: any = await a.db.prepare("SELECT COALESCE(SUM(size), 0) AS v FROM usage_parts WHERE id = ?1 AND part <> ?2").bind(id, part).first();
+    const p: ReserveParams = { id, key, bytes: (before?.v || 0) + size, kind: "mp", ttl: MULTIPART_TTL, fromParts: true };
+    const res = await a.db.batch([
+      a.db.prepare("INSERT INTO usage_parts (id, part, size) VALUES (?1, ?2, ?3) ON CONFLICT(id, part) DO UPDATE SET size = MAX(size, ?3)").bind(id, part, size),
+      reserveStmt(a, p),
+    ]);
+    if (res[1].meta?.changes === 1) return { ok: true, id };
+    return await explain(a, p);
+  } catch (e) {
+    return degraded(a, e, "分片配额预留");
+  }
+}
+
+// 完成前：按实际要合并的分片总量重新原子检查。
+export async function checkComplete(a: Acct, uploadId: string, key: string, partNumbers: number[]): Promise<Reserved | Refusal> {
+  const id = mpId(uploadId);
+  try {
+    if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
+    if (await mpExpiredForGood(a, id)) return tooOld;
+    const rows: any = await a.db.prepare("SELECT part, size FROM usage_parts WHERE id = ?1").bind(id).all();
+    const sizes = new Map<number, number>((rows.results || []).map((r: any) => [r.part, r.size]));
+    let total = 0;
+    for (const n of new Set(partNumbers)) total += sizes.get(n) || 0;
+    // 有没记录到的分片（记账故障期间上传的）时，按全部已记录和声明值兜底
+    if (partNumbers.some((n) => !sizes.has(n))) {
+      const d: any = await a.db.prepare("SELECT MAX(bytes, declared) AS v FROM usage_reservations WHERE id = ?1").bind(id).first();
+      total = Math.max(total, d?.v || 0);
+    }
+    // 预留不缩到已存分片之下（fromParts）；只有遇到没记录过的分片时才用兜底总量
+    const unknown = partNumbers.some((n) => !sizes.has(n));
+    return reserve(a, { id, key, bytes: total, kind: "mp", ttl: MULTIPART_TTL, fromParts: !unknown });
+  } catch (e) {
+    return degraded(a, e, "分片完成检查");
+  }
+}
+
+// 中止分片上传；只有确认中止（或上传本来就不存在）才释放额度。
+export async function abortAndRelease(a: Acct, uploadId: string, key: string): Promise<boolean> {
+  const held = { id: mpId(uploadId), key };
+  try {
+    const mp = await a.bucket.resumeMultipartUpload(key, uploadId);
+    await mp.abort();
+  } catch (e: any) {
+    if (!isGoneUpload(e)) {
+      console.error("[usage] 中止分片上传失败，额度继续占用：", e);
+      try {
+        await a.db.prepare("UPDATE usage_reservations SET expires = ?3 WHERE id = ?1 AND rkey = ?2").bind(held.id, key, nowSec() + MULTIPART_TTL).run();
+      } catch {}
+      return false;
+    }
+  }
+  await release(a, held);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 清理（每次都有上限）
+// ---------------------------------------------------------------------------
+
+export async function sweepMultipart(bucket: any, db: any, env: any, limit = 20, grace = 0): Promise<number> {
+  await ensureUsageTables(db);
+  const res = await db
+    .prepare("SELECT id, rkey FROM usage_reservations WHERE kind = 'mp' AND expires <= ?1 LIMIT ?2")
+    .bind(nowSec() - grace, limit)
+    .all();
+  const a: Acct = { db, bucket, owner: "", exempt: true, ready: true, cfg: quotaConfig(env) };
+  let n = 0;
+  for (const r of (res.results || []) as any[]) {
+    if (await abortAndRelease(a, String(r.id).replace(/^mp:/, ""), r.rkey)) n++;
+  }
+  await db.prepare("DELETE FROM usage_reservations WHERE kind = 'put' AND expires <= ?1").bind(nowSec() - 3600).run();
+  return n;
+}
+
+const stagingScanAt = new WeakMap<object, number>();
+
+async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Promise<void> {
+  try {
+    await sweepMultipart(bucket, db, env, 3, SWEEP_GRACE);
+    // 崩溃的 COPY/MOVE：它的暂存预留没人续期，按预留登记的前缀清掉
+    const dead: any = await db.prepare("SELECT id, rkey FROM usage_reservations WHERE kind = 'stage' AND expires <= ?1 LIMIT 2").bind(nowSec()).all();
+    for (const r of (dead.results || []) as any[]) {
+      const list: any = await bucket.list({ prefix: r.rkey, limit: 100 });
+      const keys = list.objects.map((o: any) => o.key);
+      if (keys.length) await bucket.delete(keys);
+      await syncKeys(bucket, db, keys, list.truncated ? [] : [{ id: r.id, key: r.rkey }]);
+    }
+    // 没有登记的陈旧暂存对象（老版本遗留）：每个 isolate 最多 10 分钟查一次
+    if ((stagingScanAt.get(db) || 0) < nowSec() - 600) {
+      stagingScanAt.set(db, nowSec());
+      const list: any = await bucket.list({ prefix: STAGING_PREFIX, limit: 50 });
+      const cutoff = Date.now() - cfg.stagingMaxAge * 1000;
+      const old = list.objects.filter((o: any) => new Date(o.uploaded).getTime() <= cutoff).map((o: any) => o.key);
+      if (old.length) {
+        await bucket.delete(old);
+        await syncKeys(bucket, db, old);
+      }
+    }
+  } catch (e) {
+    console.error("[usage] 顺手清理失败：", e);
+  }
+}
+
+// 写路径入口：返回记账上下文；没有 D1 绑定返回 null。
+export async function accounting(env: any, bucket: any, user: { username: string; isAdmin?: boolean } | null): Promise<Acct | null> {
+  const db = usageDb(env);
+  if (!db || !user) return null;
+  const cfg = quotaConfig(env);
+  const ready = await ensureLedger(env, bucket, db);
+  if (ready) await maintenance(env, bucket, db, cfg);
+  return { db, bucket, owner: user.username, exempt: !!user.isAdmin && cfg.adminExempt, ready, cfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +772,7 @@ export interface Counter { bytes: number; files: number }
 
 export async function readCounters(db: any): Promise<{ owner: Map<string, Counter>; top: Map<string, Counter>; site: Counter }> {
   await ensureUsageTables(db);
-  const res = await db.prepare("SELECT scope, k, bytes, files FROM usage_counters").all();
+  const res = await db.prepare("SELECT scope, k, bytes, files FROM usage_counters WHERE bytes <> 0 OR files <> 0").all();
   const out = { owner: new Map<string, Counter>(), top: new Map<string, Counter>(), site: { bytes: 0, files: 0 } as Counter };
   for (const r of (res.results || []) as any[]) {
     if (r.scope === "site") out.site = { bytes: r.bytes, files: r.files };
@@ -451,7 +792,9 @@ export async function readMeta(db: any): Promise<Record<string, string>> {
 
 export async function pendingByOwner(db: any): Promise<Map<string, number>> {
   const res = await db
-    .prepare("SELECT owner, SUM(MAX(bytes - credit_owner, 0)) AS b FROM usage_reservations WHERE expires > ?1 GROUP BY owner")
+    .prepare(`SELECT g.owner AS owner, SUM(MAX(g.b - COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = g.rkey AND o.present = 1 AND o.owner = g.owner), 0), 0)) AS b
+      FROM (SELECT owner, rkey, SUM(MAX(bytes - credit_owner, 0)) AS b FROM usage_reservations WHERE expires > ?1 AND kind <> 'stage' GROUP BY owner, rkey) g
+      GROUP BY g.owner`)
     .bind(nowSec())
     .all();
   return new Map(((res.results || []) as any[]).map((r) => [r.owner, r.b as number]));
@@ -463,174 +806,96 @@ export async function quotaFor(a: { db: any; cfg: QuotaConfig }, owner: string):
 }
 
 // ---------------------------------------------------------------------------
-// 对账扫描 / 回填
+// 对账（分页：每次最多 SCAN_PAGES_PER_CALL 页，用 cursor 续扫）
 // ---------------------------------------------------------------------------
 
-export interface ScanResult {
-  complete: boolean;
-  objects: number;
-  owner: Map<string, Counter>;
-  top: Map<string, Counter>;
-  site: Counter;
-  internalOther: Counter; // 分享记录、密钥、暂存区等：不进计数器，只汇报
-  staleStaging: string[];
-}
-
-export async function scanBucket(bucket: any): Promise<ScanResult> {
-  const r: ScanResult = {
-    complete: false, objects: 0, owner: new Map(), top: new Map(), site: { bytes: 0, files: 0 },
-    internalOther: { bytes: 0, files: 0 }, staleStaging: [],
-  };
-  const add = (m: Map<string, Counter>, k: string, size: number) => {
-    const c = m.get(k) || { bytes: 0, files: 0 };
-    c.bytes += size; c.files += 1; m.set(k, c);
-  };
-  let cursor: string | undefined;
-  const cutoff = Date.now() - STAGING_MAX_AGE * 1000;
-  for (let page = 0; page < SCAN_MAX_PAGES; page++) {
-    const list: any = await bucket.list({ cursor, include: ["customMetadata"] });
-    for (const o of list.objects || []) {
-      r.objects++;
-      if (!isTracked(o.key)) {
-        if (isInternalPath(o.key)) {
-          r.internalOther.bytes += o.size; r.internalOther.files += 1;
-          if (o.key.startsWith(INTERNAL_PREFIX + "staging/") && new Date(o.uploaded).getTime() < cutoff) r.staleStaging.push(o.key);
-        }
-        continue;
-      }
-      const e = entryOf(o);
-      add(r.owner, e.owner, e.size);
-      add(r.top, topOf(e.key), e.size);
-      r.site.bytes += e.size; r.site.files += 1;
-    }
-    if (!list.truncated) { r.complete = true; break; }
-    cursor = list.cursor;
-  }
-  return r;
-}
-
 export interface Drift { scope: string; k: string; counted: Counter; actual: Counter }
-
-export function diffCounters(cur: { owner: Map<string, Counter>; top: Map<string, Counter>; site: Counter }, scan: ScanResult): Drift[] {
-  const out: Drift[] = [];
-  const cmp = (scope: string, a: Map<string, Counter>, b: Map<string, Counter>) => {
-    for (const k of new Set([...a.keys(), ...b.keys()])) {
-      const x = a.get(k) || { bytes: 0, files: 0 };
-      const y = b.get(k) || { bytes: 0, files: 0 };
-      if (x.bytes !== y.bytes || x.files !== y.files) out.push({ scope, k, counted: x, actual: y });
-    }
-  };
-  cmp("owner", cur.owner, scan.owner);
-  cmp("top", cur.top, scan.top);
-  if (cur.site.bytes !== scan.site.bytes || cur.site.files !== scan.site.files) out.push({ scope: "site", k: "", counted: cur.site, actual: scan.site });
-  return out;
-}
 
 export interface ReconcileOutcome {
   scanned: number;
   complete: boolean;
   drift: Drift[];
   repaired: boolean;
-  stale?: boolean; // 扫描期间有写入，没有应用修正（重试即可）
+  cursor?: string; // 没扫完时带回去继续
   staleStagingDeleted: number;
-  internalOther: Counter;
+  internalOther: Counter; // 分享记录、密钥：不计入，只汇报
 }
 
-// repair=true 且扫描完整时用扫描结果替换全部计数器。替换语句都带 epoch 门闩：
-// 扫描期间若有写入提交（epoch 变了），整个替换不生效，返回 stale。
-export async function reconcile(bucket: any, db: any, repair: boolean): Promise<ReconcileOutcome> {
+export async function reconcile(env: any, bucket: any, db: any, repair: boolean, resume?: string): Promise<ReconcileOutcome> {
   await ensureUsageTables(db);
-  const before = await readMeta(db);
-  const epoch0 = before.epoch || "0";
-  const scan = await scanBucket(bucket);
-  const cur = await readCounters(db);
-  const drift = diffCounters(cur, scan);
-  const out: ReconcileOutcome = { scanned: scan.objects, complete: scan.complete, drift, repaired: false, staleStagingDeleted: 0, internalOther: scan.internalOther };
+  const out: ReconcileOutcome = { scanned: 0, complete: false, drift: [], repaired: false, staleStagingDeleted: 0, internalOther: { bytes: 0, files: 0 } };
+  if (!(await ensureLedger(env, bucket, db))) return out; // 回填还没完，再调一次继续
+  const cfg = quotaConfig(env);
+  // 续扫位置 = { R2 cursor, 上一页最后一个 key }
+  let pos: { c?: string; after: string } = { after: "" };
+  if (resume) { try { pos = JSON.parse(resume); } catch {} }
+  const bad: string[] = [];
+  const diff = new Map<string, { scope: string; k: string; bytes: number; files: number }>();
+  const bump = (scope: string, k: string, bytes: number, files: number) => {
+    const d = diff.get(scope + "\u0000" + k) || { scope, k, bytes: 0, files: 0 };
+    d.bytes += bytes; d.files += files; diff.set(scope + "\u0000" + k, d);
+  };
+  const note = (r: { o: string; t: string; b: number; f: number }, sign: 1 | -1) => {
+    bump("owner", r.o, sign * r.b, sign * r.f);
+    bump("top", r.t, sign * r.b, sign * r.f);
+    bump("site", "", sign * r.b, sign * r.f);
+  };
+  const staleStaging: string[] = [];
+  const cutoff = Date.now() - cfg.stagingMaxAge * 1000;
+  for (let page = 0; page < SCAN_PAGES_PER_CALL && !out.complete; page++) {
+    const list: any = await bucket.list({ cursor: pos.c, include: ["customMetadata"] });
+    const objects = list.objects || [];
+    out.scanned += objects.length;
+    const done = !list.truncated;
+    const last = objects.length ? objects[objects.length - 1].key : pos.after;
+    // 账本里同一键区间的行（含 R2 里已经没有的）
+    const q = done
+      ? db.prepare("SELECT key, owner, top, bytes, files FROM usage_objects WHERE present = 1 AND key > ?1").bind(pos.after)
+      : db.prepare("SELECT key, owner, top, bytes, files FROM usage_objects WHERE present = 1 AND key > ?1 AND key <= ?2").bind(pos.after, last);
+    const ledger = new Map<string, any>(((await q.all()).results || []).map((r: any) => [r.key, r]));
+    for (const o of objects) {
+      if (!isCounted(o.key)) { out.internalOther.bytes += o.size; out.internalOther.files += 1; continue; }
+      if (o.key.startsWith(STAGING_PREFIX) && new Date(o.uploaded).getTime() <= cutoff) staleStaging.push(o.key);
+      const actual = rowOf(o.key, o);
+      const have = ledger.get(o.key);
+      ledger.delete(o.key);
+      if (have && have.bytes === actual.b && have.files === actual.f && have.owner === actual.o) continue;
+      if (have) note({ o: have.owner, t: have.top, b: have.bytes, f: have.files }, -1);
+      note(actual, 1);
+      bad.push(o.key);
+    }
+    for (const have of ledger.values()) {
+      note({ o: have.owner, t: have.top, b: have.bytes, f: have.files }, -1);
+      bad.push(have.key);
+    }
+    pos = { c: list.cursor, after: last };
+    out.complete = done;
+  }
+  if (!out.complete) out.cursor = JSON.stringify(pos);
 
-  if (scan.complete && scan.staleStaging.length) {
-    try {
-      for (let i = 0; i < scan.staleStaging.length; i += 1000) await bucket.delete(scan.staleStaging.slice(i, i + 1000));
-      out.staleStagingDeleted = scan.staleStaging.length;
-    } catch (e) { console.error("[usage] 清理过期暂存对象失败：", e); }
+  const counters = await readCounters(db);
+  for (const d of diff.values()) {
+    if (!d.bytes && !d.files) continue;
+    const c = d.scope === "site" ? counters.site : (d.scope === "owner" ? counters.owner : counters.top).get(d.k) || { bytes: 0, files: 0 };
+    out.drift.push({ scope: d.scope, k: d.k, counted: c, actual: { bytes: c.bytes + d.bytes, files: c.files + d.files } });
   }
 
-  const needInit = before.initialized !== "1";
-  if (repair && scan.complete && (drift.length > 0 || needInit)) {
-    const gate = `(SELECT COALESCE((SELECT v FROM usage_meta WHERE k = 'epoch'), '0')) = ?1`;
-    const stmts: any[] = [db.prepare(`DELETE FROM usage_counters WHERE ${gate}`).bind(epoch0)];
-    const ins = (scope: string, k: string, c: Counter) =>
-      db.prepare(`INSERT INTO usage_counters (scope, k, bytes, files) SELECT ?2, ?3, ?4, ?5 WHERE ${gate}`).bind(epoch0, scope, k, c.bytes, c.files);
-    for (const [k, c] of scan.owner) stmts.push(ins("owner", k, c));
-    for (const [k, c] of scan.top) stmts.push(ins("top", k, c));
-    stmts.push(ins("site", "", scan.site));
-    stmts.push(db.prepare(`INSERT INTO usage_meta (k, v) SELECT 'initialized', '1' WHERE ${gate} ON CONFLICT(k) DO UPDATE SET v = '1'`).bind(epoch0));
-    stmts.push(db.prepare(`INSERT INTO usage_meta (k, v) SELECT 'last_reconcile', ?2 WHERE ${gate} ON CONFLICT(k) DO UPDATE SET v = ?2`).bind(epoch0, String(nowSec())));
-    stmts.push(db.prepare(`DELETE FROM usage_meta WHERE k = 'dirty' AND ${gate}`).bind(epoch0));
-    await db.batch(stmts);
-    const after = await readMeta(db);
-    out.repaired = after.epoch === before.epoch && after.initialized === "1";
-    out.stale = !out.repaired;
+  if (repair) {
+    if (staleStaging.length) {
+      await bucket.delete(staleStaging.slice(0, 1000));
+      out.staleStagingDeleted = Math.min(1000, staleStaging.length);
+    }
+    const fixed = bad.length === 0 || (await syncKeys(bucket, db, bad));
+    if (fixed && out.complete) {
+      // 计数器整体由账本重建（一个事务），顺带治好任何历史偏差
+      await db.batch([
+        db.prepare("DELETE FROM usage_counters"),
+        ...contrib(db, "present = 1", 1, []),
+        db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('last_reconcile', ?1)").bind(String(nowSec())),
+        db.prepare("DELETE FROM usage_meta WHERE k = 'dirty'"),
+      ]);
+    }
+    out.repaired = fixed && bad.length > 0;
   }
   return out;
-}
-
-// 首次使用（计数器从未初始化）时回填一次。只有抢到租约的请求去扫描，其它请求
-// 不等待（这些请求的写入暂不计入，下次对账修正）。返回计数器当前是否可用。
-export async function ensureInitialized(bucket: any, db: any): Promise<boolean> {
-  try {
-    await ensureUsageTables(db);
-    const meta = await readMeta(db);
-    if (meta.initialized === "1") return true;
-    const now = nowSec();
-    const lease = await db
-      .prepare(`INSERT INTO usage_meta (k, v) VALUES ('backfill_lease', ?1)
-        ON CONFLICT(k) DO UPDATE SET v = ?1 WHERE CAST(v AS INTEGER) < ?1 - 120`)
-      .bind(String(now))
-      .run();
-    if (!lease.meta || lease.meta.changes !== 1) return false;
-    const out = await reconcile(bucket, db, true);
-    if (!out.complete) {
-      console.error(`[usage] 回填未完成：对象超过 ${SCAN_MAX_PAGES * 1000} 个，计数器未初始化，配额暂不生效（fail-open）`);
-      return false;
-    }
-    return out.repaired || (await readMeta(db)).initialized === "1";
-  } catch (e) {
-    console.error("[usage] 回填失败：", e);
-    return false;
-  }
-}
-
-// 清理过期的分片上传预留：中止 R2 上的未完成分片（R2 对未完成分片的存储照常计费）
-export async function sweepMultipart(bucket: any, db: any, limit = 20): Promise<number> {
-  await ensureUsageTables(db);
-  const res = await db
-    .prepare("SELECT id, rkey FROM usage_reservations WHERE kind = 'mp' AND expires <= ?1 LIMIT ?2")
-    .bind(nowSec(), limit)
-    .all();
-  let n = 0;
-  for (const r of (res.results || []) as any[]) {
-    try {
-      const uploadId = String(r.id).replace(/^mp:/, "");
-      const mp = await bucket.resumeMultipartUpload(r.rkey, uploadId);
-      await mp.abort();
-    } catch {
-      // 已经完成/已被中止：忽略
-    }
-    await db.prepare("DELETE FROM usage_reservations WHERE id = ?1").bind(r.id).run();
-    n++;
-  }
-  await db.prepare("DELETE FROM usage_reservations WHERE kind = 'put' AND expires <= ?1").bind(nowSec() - 3600).run();
-  return n;
-}
-
-// 写路径入口：返回可用的记账上下文；没有 D1 绑定返回 null。
-// 计数器未初始化时先回填一次（抢不到租约的请求继续写，只是这次写入暂不计入）。
-const initialized = new WeakSet<object>();
-export async function accounting(env: any, bucket: any, user: { username: string; isAdmin?: boolean } | null): Promise<Acct | null> {
-  const a = acctFor(env, user);
-  if (!a) return null;
-  if (!initialized.has(a.db)) {
-    if (await ensureInitialized(bucket, a.db)) initialized.add(a.db);
-  }
-  return a;
 }

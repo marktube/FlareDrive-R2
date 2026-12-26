@@ -3,7 +3,7 @@
 
 import { getBucket } from "@/utils/bucket";
 import { checkPathPermission, getRequestUser, isSafeKey, isInternalPath, FOLDER_MARKER } from "@/utils/auth";
-import { OWNER_META, accounting, beginWrite, finishWrite, release, refusalResponse, isRefusal } from "@/utils/usage";
+import { OWNER_META, accounting, guardedPut, refusalResponse } from "@/utils/usage";
 import { isCrossOriginRequest, crossOriginRejectedResponse } from "@/utils/csrf";
 import { pickContentType, guessContentType } from "@/utils/response";
 
@@ -243,28 +243,12 @@ export async function onRequestPost(context) {
       onlyIf: { etagDoesNotMatch: "*" },
     };
 
-    // 配额预留（目标永远是新文件，没有覆盖抵扣）。已知长度时在读取响应体之前
-    // 就预留/拒绝——不会为了拒绝一个超额文件先下载 256 MiB；长度未知时先读进
-    // 内存（上限 32 MiB），按实际大小预留后再写入。下载中途失败什么都没写进 R2，
-    // 预留随即释放，部分下载不占额度。
-    let ticket: any = null;
-    const settle = async (obj: any) => {
-      if (!acct) return;
-      if (obj) await finishWrite(acct, ticket, obj.key, obj.size);
-      else await release(acct, ticket?.id ?? null);
-    };
-
+    // 配额预留（目标永远是新文件）。已知长度时在读取响应体之前就预留/拒绝——不会
+    // 为了拒绝一个超额文件先下载 256 MiB；长度未知时先读进内存（上限 32 MiB），
+    // 按实际大小预留后再写入。下载中途失败什么都没写进 R2，预留随即释放。
     try {
       let object = null;
       if (length !== null && !encoded) {
-        if (acct) {
-          const t = await beginWrite(acct, key, length, null);
-          if (isRefusal(t)) {
-            try { await res.body.cancel(); } catch {}
-            return refusalResponse(t);
-          }
-          ticket = t;
-        }
         // 已知长度：边下边写，不占内存。M2：流也要逐字节计数——只靠声明的
         // Content-Length 拦不住谎报长度的服务端（声明小、实际多发）。
         let sizeExceeded = false;
@@ -293,9 +277,14 @@ export async function onRequestPost(context) {
           const stream = typeof FixedLengthStream !== "undefined"
             ? counted.pipeThrough(new FixedLengthStream(length))
             : counted;
-          object = await bucket.put(key, stream, options);
+          const r = await guardedPut(acct, key, length, true, () => bucket.put(key, stream, options));
+          if (r.refusal) {
+            try { await res.body.cancel(); } catch {}
+            try { await stream.cancel(); } catch {}
+            return refusalResponse(r.refusal);
+          }
+          object = (r as any).obj;
         } catch (e) {
-          await settle(null);
           if (sizeExceeded) return json({ error: `文件过大，上限为 ${maxBytes} 字节` }, 413);
           throw e;
         }
@@ -321,19 +310,10 @@ export async function onRequestPost(context) {
           buffer.set(c, offset);
           offset += c.byteLength;
         }
-        if (acct) {
-          const t = await beginWrite(acct, key, buffer.byteLength, null);
-          if (isRefusal(t)) return refusalResponse(t);
-          ticket = t;
-        }
-        try {
-          object = await bucket.put(key, buffer, options);
-        } catch (e) {
-          await settle(null);
-          throw e;
-        }
+        const r = await guardedPut(acct, key, buffer.byteLength, true, () => bucket.put(key, buffer, options));
+        if (r.refusal) return refusalResponse(r.refusal);
+        object = (r as any).obj;
       }
-      await settle(object);
       if (object) return json({ key: object.key, size: object.size, contentType: contentType || null });
       // put 返回 null：head 与 put 之间有人抢先建了同名文件，换下一个名字重下。
       nameIndex = idx + 1;

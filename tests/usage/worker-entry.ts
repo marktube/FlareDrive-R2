@@ -6,10 +6,34 @@ import * as usage from "@/functions/api/usage";
 import * as children from "@/functions/api/children/[[path]]";
 import * as d1auth from "@/utils/d1auth";
 
+// fault injection for R2: failput=<key>; putdelay=<ms>; deldelay=<ms>; abortfail
+function wrapBucket(b: any, hooks: string[]) {
+  const val = (n: string) => hooks.find((h) => h.startsWith(n + "="))?.slice(n.length + 1);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  return {
+    head: (...a: any[]) => b.head(...a), get: (...a: any[]) => b.get(...a), list: (...a: any[]) => b.list(...a),
+    createMultipartUpload: (...a: any[]) => b.createMultipartUpload(...a),
+    resumeMultipartUpload: (k: string, id: string) => {
+      const mp = b.resumeMultipartUpload(k, id);
+      return {
+        uploadPart: (...a: any[]) => mp.uploadPart(...a), complete: (...a: any[]) => mp.complete(...a),
+        abort: () => (hooks.includes("abortfail") ? Promise.reject(new Error("internal error")) : mp.abort()),
+      };
+    },
+    put: async (k: string, v: any, o?: any) => {
+      if (val("failput") === k) throw new Error("injected put failure");
+      if (val("putdelay")) await sleep(Number(val("putdelay")));
+      return b.put(k, v, o);
+    },
+    delete: async (k: any) => { if (val("deldelay")) await sleep(Number(val("deldelay"))); return b.delete(k); },
+  };
+}
 function wrapEnv(env: any, req: Request) {
   const hook = req.headers.get("x-test-hook") || "";
+  const hooks = hook.split(";");
   return new Proxy(env, {
     get(t, k: any) {
+      if (k === "BUCKET" && hook) return wrapBucket(t.BUCKET, hooks);
       if (k !== "DB") return t[k];
       if (hook === "nodb") return undefined;
       if (hook === "brokenusage") {
@@ -25,6 +49,13 @@ function wrapEnv(env: any, req: Request) {
 }
 export default {
   async fetch(request: Request, env: any, ctx: any) {
+    const forced = request.headers.get("x-test-cl"); // present a chosen Content-Length to the handler
+    if (forced !== null) {
+      const h = new Headers(request.headers);
+      h.set("content-length", forced);
+      const real = request;
+      request = new Proxy(real, { get: (t: any, k) => (k === "headers" ? h : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
+    }
     const url = new URL(request.url);
     const segs = url.pathname.split("/").filter(Boolean);
     const mk = (path: string[]) => ({ request, env: wrapEnv(env, request), params: { path }, waitUntil: (p: any) => ctx.waitUntil(p), data: {} });

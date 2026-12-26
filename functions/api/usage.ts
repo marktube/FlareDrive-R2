@@ -32,7 +32,8 @@ export async function onRequestGet(context) {
   if (!bucket) return json({ error: "存储桶未配置" }, 500);
 
   try {
-    const a = await accounting(context.env, bucket, user); // 首次访问时回填
+    // 只有管理员的查看会推进回填和清理；普通账户只读，不能借此反复触发扫描和删除
+    if (user.isAdmin) await accounting(context.env, bucket, user);
     await ensureUsageTables(db);
     const cfg = quotaConfig(context.env);
     const [counters, meta, pending] = await Promise.all([readCounters(db), readMeta(db), pendingByOwner(db)]);
@@ -47,7 +48,7 @@ export async function onRequestGet(context) {
 
     const out: any = {
       enabled: true,
-      initialized: meta.initialized === "1",
+      initialized: meta.ledger_ready === "1",
       me: { owner: user.username, bytes: mine.bytes, files: mine.files, pending: pending.get(user.username) || 0, quota, exempt: user.isAdmin && cfg.adminExempt },
       dirs,
     };
@@ -104,7 +105,7 @@ export async function onRequestPost(context) {
   try {
     await ensureUsageTables(db);
     if (body.action === "reconcile") {
-      const out = await reconcile(bucket, db, body.repair === true);
+      const out = await reconcile(context.env, bucket, db, body.repair === true, typeof body.cursor === "string" ? body.cursor : undefined);
       return json({ ...out, drift: out.drift.slice(0, 200) });
     }
     if (body.action === "quota") {
@@ -120,7 +121,7 @@ export async function onRequestPost(context) {
       return json({ ok: true });
     }
     if (body.action === "sweep") {
-      return json({ aborted: await sweepMultipart(bucket, db, 100) });
+      return json({ aborted: await sweepMultipart(bucket, db, context.env, 40) });
     }
     return json({ error: "未知操作" }, 400);
   } catch (e) {

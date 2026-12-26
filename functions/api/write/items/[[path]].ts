@@ -1,8 +1,9 @@
 import { notFound, parseBucketPath } from "@/utils/bucket";
 import { get_auth_status, getRequestUser, checkPathPermission, isInternalPath, isThumbnailKey, isSafeKey } from "@/utils/auth";
 import {
-  OWNER_META, MULTIPART_TTL, Deltas, entryOf, accounting, beginWrite, finishWrite, recordDeletes,
-  reserve, growReservation, release, commit, refusalResponse, isRefusal, sweepMultipart, isTracked,
+  OWNER_META, accounting, guardedPut, syncKeys, release, refusalResponse, isRefusal, isCounted, publicMeta,
+  parseContentLength, capStream, onlyIfFor, mpId, reserveMultipart, addPart, checkComplete, abortAndRelease,
+  uploadBoundElsewhere, isGoneUpload,
 } from "@/utils/usage";
 import { deleteUnreferencedThumbnails } from "@/utils/thumbnails";
 import { deleteSharesForKeys, rebindSharesEtag } from "@/utils/shares";
@@ -102,28 +103,15 @@ export async function onRequestPostCreateMultipart(context) {
   });
 
   // 配额：分片上传的额度用 "mp:<uploadId>" 预留。客户端带 fd-size（文件总大小）
-  // 时一次预留，超额在传第一片之前就被拒绝；不带时（旧客户端、curl）每片到达时
-  // 逐片增量预留（见 onRequestPutMultipart）。预留 24 小时过期，每传一片续期；
-  // 过期未完成的上传由 sweepMultipart 中止，不会永久占额度或存储。
-  if (acct && isTracked(path)) {
-    const declared = parseInt(request.headers.get("fd-size") || "", 10);
-    const old = Number.isFinite(declared) && declared > 0 ? await bucket.head(path) : null;
-    const oldE = old ? entryOf(old) : null;
-    const r = await reserve(acct, {
-      id: "mp:" + multipartUpload.uploadId,
-      key: path,
-      kind: "mp",
-      ttl: MULTIPART_TTL,
-      bytes: Number.isFinite(declared) && declared > 0 ? declared : 0,
-      creditOwner: oldE && oldE.owner === acct.owner ? oldE.size : 0,
-      creditSite: oldE ? oldE.size : 0,
-    });
+  // 时超额在传第一片之前就被拒绝；不带时逐片增量预留（见 onRequestPutMultipart）。
+  if (acct && isCounted(path)) {
+    const raw = request.headers.get("fd-size") || "";
+    const declared = /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : 0;
+    const r = await reserveMultipart(acct, multipartUpload.uploadId, path, declared);
     if (isRefusal(r)) {
       try { await multipartUpload.abort(); } catch {}
       return refusalResponse(r);
     }
-    // 顺手清理别人遗留的过期分片上传（尽力而为）
-    sweepMultipart(bucket, acct.db, 3).catch(() => {});
   }
 
   return new Response(
@@ -146,7 +134,9 @@ export async function onRequestPostCompleteMultipart(context) {
   const completeBody: { parts: Array<any> } = await request.json();
   const user = await getRequestUser(context);
   const acct = await accounting(context.env, bucket, user);
-  const rid = "mp:" + uploadId;
+  if (acct && (await uploadBoundElsewhere(acct, uploadId, path))) {
+    return new Response("分片上传与账户或目标不符", { status: 403 });
+  }
 
   // F3：分片完成没有条件写入（R2 的 complete 不支持 onlyIf）。客户端发
   // If-None-Match: * 时，先查目标是否已存在；已存在则中止分片上传并返回
@@ -155,12 +145,10 @@ export async function onRequestPostCompleteMultipart(context) {
   if ((request.headers.get("if-none-match") || "").trim() === "*") {
     const existing = await bucket.head(path);
     if (existing) {
-      try {
-        await multipartUpload.abort();
-      } catch {
-        // 中止失败不影响本次 412（孤儿分片由 R2 侧清理）
+      if (acct) await abortAndRelease(acct, uploadId, path);
+      else {
+        try { await multipartUpload.abort(); } catch {}
       }
-      if (acct) await release(acct, rid);
       return new Response(JSON.stringify({ error: "目标文件已存在" }), {
         status: 412,
         headers: { "Content-Type": "application/json" },
@@ -168,20 +156,23 @@ export async function onRequestPostCompleteMultipart(context) {
     }
   }
 
-  // 覆盖时：旧文件的大小/归属在完成前读出（用于计数器的净增量）
-  const oldObj = acct && isTracked(path) ? await bucket.head(path) : null;
+  // 配额：完成前按实际要合并的分片总量重新原子检查（预留可能已过期、空间已让给别人）
+  if (acct && isCounted(path)) {
+    const numbers = (completeBody.parts || []).map((p: any) => Number(p?.partNumber));
+    const c = await checkComplete(acct, uploadId, path, numbers);
+    if (isRefusal(c)) {
+      if (c.status === 507) await abortAndRelease(acct, uploadId, path);
+      return refusalResponse(c);
+    }
+  }
   try {
     const object = await multipartUpload.complete(completeBody.parts);
-    if (acct && isTracked(path)) {
-      const d = new Deltas();
-      if (oldObj) d.sub(entryOf(oldObj));
-      d.add({ key: path, size: object.size, owner: acct.owner });
-      await commit(acct, rid, d);
-    }
+    if (acct) await syncKeys(bucket, acct.db, [path], [{ id: mpId(uploadId), key: path }]);
     return new Response(null, {
       headers: { etag: object.httpEtag },
     });
   } catch (error: any) {
+    if (acct && isGoneUpload(error)) await release(acct, { id: mpId(uploadId), key: path });
     return new Response(error.message, { status: 400 });
   }
 }
@@ -247,7 +238,7 @@ export async function onRequestPostFixMetadata(context) {
   }
 
   const { key, size, uploaded } = obj;
-  return new Response(JSON.stringify({ key, size, uploaded, customMetadata, sharesRebound, sharesRebindFailed }), {
+  return new Response(JSON.stringify({ key, size, uploaded, customMetadata: publicMeta(customMetadata), sharesRebound, sharesRebindFailed }), {
     headers: { "Content-Type": "application/json" },
   });
 }
@@ -298,35 +289,30 @@ export async function onRequestPutMultipart(context) {
   const uploadId = new URLSearchParams(url.search).get("uploadId");
   const multipartUpload = await bucket.resumeMultipartUpload(path, uploadId);
 
-  // 配额：这一片的字节必须先在预留里有位置（已按 fd-size 预留过的直接放行，
-  // 超出部分按增量再预留）。额度不够：中止整个上传、释放预留，返回 507。
+  const partNumber = parseInt(new URLSearchParams(url.search).get("partNumber") || "", 10);
+  const length = parseContentLength(request.headers);
+  if (Number.isNaN(length)) return new Response("Content-Length 无效", { status: 400 });
+  if (!(partNumber >= 1 && partNumber <= 10000)) return new Response("partNumber 无效", { status: 400 });
+
+  // 配额：这一片的字节必须先在预留里有位置。额度不够：中止整个上传，返回 507。
   const user = await getRequestUser(context);
   const acct = await accounting(context.env, bucket, user);
-  if (acct && isTracked(path)) {
-    const len = request.headers.get("content-length");
-    const partBytes = len !== null && /^\d+$/.test(len) ? parseInt(len, 10) : NaN;
-    if (!Number.isFinite(partBytes)) return new Response("需要 Content-Length", { status: 411 });
-    const g = await growReservation(acct, "mp:" + uploadId, path, partBytes);
+  if (acct && isCounted(path)) {
+    if (length === null) return new Response("需要 Content-Length", { status: 411 });
+    if (await uploadBoundElsewhere(acct, uploadId, path)) return new Response("分片上传与账户或目标不符", { status: 403 });
+    const g = await addPart(acct, uploadId, path, partNumber, length);
     if (isRefusal(g)) {
-      try { await multipartUpload.abort(); } catch {}
-      await release(acct, "mp:" + uploadId);
+      if (g.status === 507) await abortAndRelease(acct, uploadId, path);
       return refusalResponse(g);
     }
   }
 
-  const partNumber = parseInt(
-    new URLSearchParams(url.search).get("partNumber")
-  );
   let uploadedPart;
   try {
-    uploadedPart = await multipartUpload.uploadPart(
-      partNumber,
-      request.body
-    );
+    uploadedPart = await multipartUpload.uploadPart(partNumber, length === null ? request.body : capStream(request.body, length));
   } catch (e) {
-    // 分片没传成（上传已被中止/过期等）：不让这一片的预留悬着。客户端重试时
-    // growReservation 会按需重建预留。
-    if (acct && isTracked(path)) await release(acct, "mp:" + uploadId);
+    // 只有上传本身已经不存在时才释放；其它失败保留预留（已传的分片还占着 R2）
+    if (acct && isGoneUpload(e)) await release(acct, { id: mpId(uploadId), key: path });
     throw e;
   }
 
@@ -363,8 +349,10 @@ export async function onRequestPut(context) {
   const user = await getRequestUser(context);
   const acct = await accounting(context.env, bucket, user);
 
-  let content = request.body;
+  let content: any = request.body;
   let sizeHint: number | null = null; // 本次写入的字节数（用于配额预留）
+  const length = parseContentLength(request.headers);
+  if (Number.isNaN(length)) return new Response("Content-Length 无效", { status: 400 });
   const customMetadata: Record<string, string> = {};
   if (user) customMetadata[OWNER_META] = user.username;
   // 之前这里完全没有设置 httpMetadata，导致所有走普通 PUT（非分片）上传的文件
@@ -413,31 +401,21 @@ export async function onRequestPut(context) {
     }
     // 缩略图记在创建者名下（也计入全站）：否则任何可写账户都能无限上传
     // 不同内容的"缩略图"绕过配额。
-    let tk: any = null;
-    if (acct) {
-      const t = await beginWrite(acct, path, bytes.byteLength, null);
-      if (isRefusal(t)) return refusalResponse(t);
-      tk = t;
-    }
-    let obj;
-    try {
-      obj = await bucket.put(path, bytes, {
+    const r = await guardedPut(acct, path, bytes.byteLength, true, () =>
+      bucket.put(path, bytes, {
         onlyIf: { etagDoesNotMatch: "*" },
         httpMetadata: { contentType: "image/png" },
         customMetadata: user ? { [OWNER_META]: user.username } : undefined,
-      });
-    } catch (e) {
-      if (acct) await release(acct, tk?.id ?? null);
-      throw e;
-    }
+      })
+    );
+    if (r.refusal) return refusalResponse(r.refusal);
+    const obj = (r as any).obj;
     if (!obj) {
       // 已存在且内容必然相同（摘要即内容），幂等成功。
-      if (acct) await release(acct, tk?.id ?? null);
       return new Response(JSON.stringify({ key: path, existed: true }), {
         headers: { "Content-Type": "application/json" },
       });
     }
-    if (acct) await finishWrite(acct, tk, path, obj.size);
     const { key, size, uploaded } = obj;
     return new Response(JSON.stringify({ key, size, uploaded }), {
       headers: { "Content-Type": "application/json" },
@@ -455,39 +433,39 @@ export async function onRequestPut(context) {
     customMetadata,
     httpMetadata: contentType ? { contentType } : undefined,
   };
-  if ((request.headers.get("if-none-match") || "").trim() === "*") {
-    putOptions.onlyIf = { etagDoesNotMatch: "*" };
-  }
+  const onlyNew = (request.headers.get("if-none-match") || "").trim() === "*";
+  const exists = () =>
+    new Response(JSON.stringify({ error: "目标文件已存在" }), { status: 412, headers: { "Content-Type": "application/json" } });
+  const old = await bucket.head(path);
+  if (onlyNew && old) return exists();
+  // 写入总是带条件：原来不存在 → 只创建；存在 → 只覆盖读到的那一版。
+  // 同一个 key 的并发写入，输的一方得到 412，而不是互相覆盖。
+  putOptions.onlyIf = onlyIfFor(old);
 
-  // 配额：写入前按净增量预留（覆盖时扣掉旧文件）。大小来自 Content-Length
-  //（R2 的流式写入本来就要求事先知道长度）或复制源的大小。
-  let ticket: any = null;
-  if (acct && isTracked(path)) {
-    if (sizeHint === null) {
-      const len = request.headers.get("content-length");
-      if (len === null || !/^\d+$/.test(len)) return new Response("需要 Content-Length", { status: 411 });
-      sizeHint = parseInt(len, 10);
-    }
-    const old = putOptions.onlyIf ? null : await bucket.head(path);
-    const t = await beginWrite(acct, path, sizeHint, old);
-    if (isRefusal(t)) return refusalResponse(t);
-    ticket = t;
+  // 配额：写入前按净增量预留。大小来自复制源或 Content-Length。
+  if (sizeHint === null) {
+    if (length !== null) content = capStream(content, length);
+    else if (acct && isCounted(path)) return new Response("需要 Content-Length", { status: 411 });
+    sizeHint = length ?? 0;
   }
-  let obj;
+  let result: any;
   try {
-    obj = await bucket.put(path, content, putOptions);
-  } catch (e) {
-    if (acct) await release(acct, ticket?.id ?? null);
+    result = await guardedPut(acct, path, sizeHint, !old, () => bucket.put(path, content, putOptions));
+  } catch (e: any) {
+    if (/FixedLengthStream|content.?length|expected \d+ bytes|too (many|few) bytes/i.test(String(e?.message || e))) {
+      return new Response("请求体长度与 Content-Length 不符", { status: 400 });
+    }
     throw e;
   }
+  if (result.refusal) return refusalResponse(result.refusal);
+  const obj = result.obj;
   if (!obj) {
-    if (acct) await release(acct, ticket?.id ?? null);
-    return new Response(JSON.stringify({ error: "目标文件已存在" }), {
+    if (onlyNew || !old) return exists();
+    return new Response(JSON.stringify({ error: "文件在写入期间被其他请求修改，请重试" }), {
       status: 412,
       headers: { "Content-Type": "application/json" },
     });
   }
-  if (acct && ticket) await finishWrite(acct, ticket, path, obj.size);
   const { key, size, uploaded } = obj;
   return new Response(JSON.stringify({ key, size, uploaded }), {
     headers: { "Content-Type": "application/json" },
@@ -532,18 +510,22 @@ export async function onRequestDelete(context) {
   }
 
   // DELETE ?uploadId=…：中止分片上传并释放它的额度预留（客户端失败/取消时调用；
-  // 没人调用时由预留过期 + sweepMultipart 兜底）。
+  // 没人调用时由预留过期 + sweepMultipart 兜底）。中止没成功就不释放额度。
   const abortId = new URL(context.request.url).searchParams.get("uploadId");
   if (abortId) {
-    try {
-      const mp = await bucket.resumeMultipartUpload(path, abortId);
-      await mp.abort();
-    } catch {
-      // 已完成或已中止：忽略
-    }
     const au = await getRequestUser(context);
     const aa = await accounting(context.env, bucket, au);
-    if (aa) await release(aa, "mp:" + abortId);
+    if (aa) {
+      if (await uploadBoundElsewhere(aa, abortId, path)) return new Response("分片上传与账户或目标不符", { status: 403 });
+      if (!(await abortAndRelease(aa, abortId, path))) return new Response("中止失败，请稍后重试", { status: 503 });
+    } else {
+      try {
+        const mp = await bucket.resumeMultipartUpload(path, abortId);
+        await mp.abort();
+      } catch {
+        // 已完成或已中止：忽略
+      }
+    }
     return new Response(null, { status: 204 });
   }
 
@@ -551,21 +533,20 @@ export async function onRequestDelete(context) {
   // 摘要被其他文件（重命名/复制/重复上传）共享时不删，清理失败也不
   // 影响本次删除的 204。
   let digest: string | null = null;
-  let headObj: any = null;
   try {
-    headObj = await bucket.head(path);
+    const headObj = await bucket.head(path);
     digest = headObj?.customMetadata?.thumbnail ?? null;
   } catch {
     // 没有元数据就按无缩略图处理。
   }
 
   await bucket.delete(path);
-  // 用量：被删文件的字节还给它的归属账户；顺带删掉的缩略图同理。
+  // 用量：账本按 R2 现状同步——同一个文件被并发删多次也只减一次。
   const user = await getRequestUser(context);
   const acct = await accounting(context.env, bucket, user);
-  if (acct && headObj) await recordDeletes(acct, [entryOf(headObj)]);
+  if (acct) await syncKeys(bucket, acct.db, [path]);
   if (digest)
-    await deleteUnreferencedThumbnails(bucket, [digest], [path], acct ? (removed) => recordDeletes(acct, removed.map(entryOf)) : undefined);
+    await deleteUnreferencedThumbnails(bucket, [digest], [path], acct ? (removed) => syncKeys(bucket, acct.db, removed) : undefined);
   // N8：删文件时撤销指向它的分享（孤儿记录不留；链接本身已因 etag 比对失效）。
   await deleteSharesForKeys(bucket, [path]);
   return new Response(null, { status: 204 });

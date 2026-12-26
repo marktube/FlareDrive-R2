@@ -1809,36 +1809,50 @@ export default {
       return data;
     },
     async openUsage() {
+      const epoch = this.sessionEpoch;
       this.showUsage = true;
       this.usageError = '';
       this.usageMessage = '';
       this.usageLoading = true;
       try {
-        this.usage = await this.usageRequest('GET');
+        const data = await this.usageRequest('GET');
+        if (epoch !== this.sessionEpoch) return;
+        this.usage = data;
       } catch (error) {
-        this.usageError = error.message;
+        if (epoch === this.sessionEpoch) this.usageError = error.message;
       } finally {
-        this.usageLoading = false;
+        if (epoch === this.sessionEpoch) this.usageLoading = false;
       }
     },
     closeUsage() {
       this.showUsage = false;
     },
     async usageReconcile(repair) {
+      const epoch = this.sessionEpoch;
       this.usageBusy = true;
       this.usageMessage = '';
       try {
-        const r = await this.usageRequest('POST', { action: 'reconcile', repair });
+        let cursor, r, scanned = 0, found = 0, fixed = false;
+        do {
+          r = await this.usageRequest('POST', { action: 'reconcile', repair, cursor });
+          if (epoch !== this.sessionEpoch) return;
+          scanned += r.scanned;
+          found += r.drift.length;
+          fixed = fixed || r.repaired;
+          cursor = r.cursor;
+          this.usageMessage = `正在扫描，已处理 ${scanned} 个对象…`;
+        } while (cursor);
         this.usageMessage = !r.complete
-          ? `扫描了 ${r.scanned} 个对象但未扫完（超过 2 万个），没有修改计数器`
-          : r.drift.length === 0
-            ? `扫描 ${r.scanned} 个对象，计数器与实际一致`
-            : (r.repaired ? `发现 ${r.drift.length} 项偏差，已修正` : (repair ? '扫描期间有新的写入，未应用修正，请重试' : `发现 ${r.drift.length} 项偏差（未修正）`));
-        this.usage = await this.usageRequest('GET');
+          ? '用量账本还在回填，请稍后再试'
+          : found === 0
+          ? `扫描 ${scanned} 个对象，计数器与实际一致`
+          : (fixed ? `发现 ${found} 项偏差，已修正` : `发现 ${found} 项偏差（未修正）`);
+        const data = await this.usageRequest('GET');
+        if (epoch === this.sessionEpoch) this.usage = data;
       } catch (error) {
-        this.usageMessage = '对账失败：' + error.message;
+        if (epoch === this.sessionEpoch) this.usageMessage = '对账失败：' + error.message;
       } finally {
-        this.usageBusy = false;
+        if (epoch === this.sessionEpoch) this.usageBusy = false;
       }
     },
 
@@ -2076,6 +2090,13 @@ export default {
     // F-c29b3ab796 等）。登录成功换账号时也先调它（不清凭据本身）。
     resetSessionState() {
       this.sessionEpoch++;
+      // 用量面板里是上一个账户的数据（管理员视图含各账户用量），换会话即清空
+      this.showUsage = false;
+      this.usage = null;
+      this.usageLoading = false;
+      this.usageBusy = false;
+      this.usageError = '';
+      this.usageMessage = '';
       this.loginAttempt++;
       this.shareGen++;
       this.rawTokens = [];
