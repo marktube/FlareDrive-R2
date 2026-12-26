@@ -194,10 +194,10 @@ await group("D8 heartbeat renews", Q(8 * MB, 100 * MB, { QUOTA_HEARTBEAT_SECONDS
 
 await group("D9 aborted directory COPY is accounted", Q(20 * MB, 100 * MB), async (t) => {
   for (const n of ["a", "b", "c"]) await t.put(`docs/src/${n}.bin`, MB);
-  await t.put("docs/dst/keep.bin", 10);
+  await t.put("docs/dst/a.bin", 10); // gets overwritten before the failure, so it stays
   const r = await t.dav("COPY", "docs/src/", { headers: { Destination: "http://t.test/dav/docs/dst/", "x-test-hook": "failput=docs/dst/b.bin" } });
   check("copy reports failure", r.status >= 500, String(r.status));
-  check("some destination objects were committed", (await t.bucket.head("docs/dst/a.bin")) !== null);
+  check("the overwritten destination file keeps the new content", (await t.bucket.head("docs/dst/a.bin"))?.size === MB);
   check("counters include them", (await site(t)) === (await r2bytes(t)), `${await site(t)} vs ${await r2bytes(t)}`);
   check("no reservation left", (await t.activeRes()).length === 0);
 });
@@ -223,6 +223,76 @@ await group("D10 delete racing a rewrite", Q(20 * MB, 100 * MB), async (t) => {
   await t.put("docs/r.bin", 2 * MB);
   await del;
   check("counters match R2 afterwards", (await site(t)) === (await r2bytes(t)), `${await site(t)} vs ${await r2bytes(t)}`);
+});
+
+const dest = (p, extra = {}) => ({ headers: { Destination: "http://t.test/dav/" + p, ...extra } });
+const Z = "z".repeat(930), longDir = "D" + "x".repeat(100);
+await group("M1 failed MOVE leaves no copies", Q(12 * MB, 500 * MB), async (t) => {
+  await t.put("S/a", 10 * MB); await t.put("S/" + Z, 1);
+  await t.dav("MKCOL", longDir + "/");
+  const r = await t.dav("MOVE", "S/", dest(longDir + "/"));
+  check("over-long target refused up front", r.status === 400, String(r.status));
+  check("nothing duplicated", (await r2bytes(t)) === 10 * MB + 1, String(await r2bytes(t)));
+  await t.put("T/a", MB); await t.put("T/b", MB); await t.dav("MKCOL", "E/");
+  await t.dav("MOVE", "T/", dest("E/", { "x-test-hook": "failput=E/b" }));
+  check("files newly created by a failed MOVE are rolled back", (await t.bucket.head("E/a")) === null && (await t.bucket.head("T/a")) !== null);
+});
+await group("M2 directory COPY gets no advance credit", Q(21 * MB, 500 * MB), async (t) => {
+  await t.put("S/a0", 10 * MB); await t.put("D/old", 10 * MB);
+  const p = t.dav("COPY", "S/", dest("D/", { "x-test-hook": "putdelay=800" }));
+  await sleep(300);
+  await t.del("D/old"); await t.put("docs/n", 7 * MB);
+  await p;
+  check("delete during COPY does not count the space twice", (await r2bytes(t)) <= 21 * MB, String(await r2bytes(t)));
+});
+await group("M3 parallel MOVEs of one source", Q(12 * MB, 500 * MB), async (t) => {
+  await t.put("docs/a", 10 * MB);
+  const rs = await Promise.all([1, 2, 3, 4, 5].map((i) => t.dav("MOVE", "docs/a", dest("docs/m" + i, { "x-test-hook": "putdelay=1000" }))));
+  const st = rs.map((r) => r.status);
+  check("only one MOVE wins", st.filter((s) => s === 201).length === 1, st.join());
+  check("one copy in R2", (await r2bytes(t)) === 10 * MB, String(await r2bytes(t)));
+  check("no reservation left", (await t.activeRes()).length === 0);
+});
+await group("M3 source deleted during MOVE", Q(12 * MB, 500 * MB), async (t) => {
+  await t.put("docs/a", 10 * MB);
+  const p = t.dav("MOVE", "docs/a", dest("docs/b", { "x-test-hook": "putdelay=1200" }));
+  await sleep(500);
+  await t.del("docs/a");
+  const r = await t.put("docs/c", 10 * MB);
+  check("space freed by deleting a moving source is not granted again", r.status === 507, String(r.status));
+  await p;
+  check("R2 within quota", (await r2bytes(t)) <= 12 * MB, String(await r2bytes(t)));
+});
+await group("M4 source swapped during COPY", Q(12 * MB, 500 * MB), async (t) => {
+  await t.put("S/a", 1); await t.put("S/b", 1);
+  const ps = [1, 2, 3, 4].map((i) => t.dav("COPY", "S/", dest(`C${i}/`, { "x-test-hook": "putdelay=1500" })));
+  await sleep(700);
+  await t.put("S/b", 10 * MB);
+  const st = (await Promise.all(ps)).map((r) => r.status);
+  check("R2 within quota", (await r2bytes(t)) <= 12 * MB, `${await r2bytes(t)} ${st}`);
+  check("counters match", (await site(t)) === (await r2bytes(t)));
+});
+await group("M5 multipart overwrite occupies extra space", Q(20 * MB, 25 * MB), async (t) => {
+  const P = 10 * MB;
+  await t.put("docs/a", P); await t.put("docs/b", P);
+  const st = [];
+  for (const k of ["docs/a", "docs/b"]) {
+    const { id } = await mp.create(t, k);
+    st.push(id ? (await mp.part(t, k, id, 1, P)).status : 507);
+  }
+  check("parts over a full quota are refused even as an overwrite", st.every((s) => s === 507), st.join());
+});
+await group("M6 request that dies mid-COPY is recounted", Q(50 * MB, 500 * MB), async (t) => {
+  for (let i = 10; i < 30; i++) await t.put("S/f" + i, MB);
+  await t.dav("COPY", "S/", dest("C/", { "x-test-hook": "budget=100" }));
+  await t.db.prepare("UPDATE usage_reservations SET expires = 0").run();
+  for (let i = 0; i < 4; i++) await t.put("docs/tick", 1);
+  check("counters include everything left in R2", (await site(t)) === (await r2bytes(t)), `${await site(t)} vs ${await r2bytes(t)}`);
+});
+await group("M6 directory size cap", Q(50 * MB, 500 * MB, { DAV_MAX_COPY_FILES: "3" }), async (t) => {
+  for (let i = 0; i < 4; i++) await t.put("S/f" + i, 10);
+  for (const m of ["COPY", "MOVE"]) check(`${m} above the cap is refused before writing`, (await t.dav(m, "S/", dest("C/"))).status === 507);
+  check("nothing written", (await r2bytes(t)) === 40);
 });
 
 await group("L lows", Q(12 * MB, 100 * MB, { QUOTA_MAX_PENDING_UPLOADS: "3" }), async (t) => {

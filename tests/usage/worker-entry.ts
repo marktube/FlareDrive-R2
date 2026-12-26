@@ -31,6 +31,16 @@ function wrapBucket(b: any, hooks: string[]) {
 function wrapEnv(env: any, req: Request) {
   const hook = req.headers.get("x-test-hook") || "";
   const hooks = hook.split(";");
+  const bm = /^budget=(\d+)$/.exec(hook);
+  if (bm) {
+    let left = Number(bm[1]);
+    const tick = () => { if (--left < 0) throw new Error("Too many subrequests."); };
+    const B = env.BUCKET, D = env.DB;
+    const bucket = new Proxy(B, { get: (t: any, k: any) => k === "resumeMultipartUpload" ? t[k].bind(t) : (...a: any[]) => { tick(); return t[k](...a); } });
+    const wrap = (s: any): any => ({ _s: s, bind: (...a: any[]) => wrap(s.bind(...a)), run: async () => { tick(); return s.run(); }, all: async () => { tick(); return s.all(); }, first: async (...a: any[]) => { tick(); return s.first(...a); } });
+    const db = { prepare: (q: string) => wrap(D.prepare(q)), batch: async (l: any[]) => { tick(); return D.batch(l.map((x) => x._s)); } };
+    return { ...env, BUCKET: bucket, DB: db };
+  }
   return new Proxy(env, {
     get(t, k: any) {
       if (k === "BUCKET" && hook) return wrapBucket(t.BUCKET, hooks);

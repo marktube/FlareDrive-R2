@@ -38,6 +38,9 @@ const DAV_BASE = "/dav/";
 const ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND";
 const WRITE_METHODS = new Set(["PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPPATCH", "LOCK", "UNLOCK"]);
 const MAX_BUFFERED_UPLOAD = 64 * 1024 * 1024;
+// 目录 COPY/MOVE 每个文件约 6 次 R2 调用；Workers 免费版单个请求上限 1000 次
+const DEFAULT_MAX_COPY_FILES = 150;
+const MAX_KEY_BYTES = 1024; // R2 的 key 长度上限
 
 type Resource =
   | { kind: "none" }
@@ -121,15 +124,21 @@ async function deleteKeys(bucket, keys: string[]): Promise<void> {
 
 // stampOwner：COPY 的副本归复制者（传用户名）；MOVE 保持原归属（传 null，原样带过去）。
 // onlyIf：最终目标用条件写入，期间被别人写过就返回 "conflict"，不覆盖。
+// expect：配额是按列目录时看到的版本算的；源在此期间被换掉就放弃（"changed"）。
 async function copyObject(
   bucket,
   from: string,
   to: string,
   stampOwner: string | null,
-  onlyIf?: Record<string, string>
-): Promise<"ok" | "missing" | "conflict"> {
+  onlyIf?: Record<string, string>,
+  expect?: { etag: string; size: number }
+): Promise<"ok" | "missing" | "conflict" | "changed"> {
   const source = await bucket.get(from);
   if (!source) return "missing";
+  if (expect && (source.etag !== expect.etag || source.size !== expect.size)) {
+    await source.body?.cancel();
+    return "changed";
+  }
   const written = await bucket.put(to, source.body, {
     httpMetadata: source.httpMetadata,
     customMetadata: stampOwner === null ? source.customMetadata : { ...(source.customMetadata || {}), [OWNER_META]: stampOwner },
@@ -476,9 +485,15 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     srcKeys = listed.keys;
     srcObjects = listed.objects;
   }
+  const maxFiles = Number(env.DAV_MAX_COPY_FILES) > 0 ? Number(env.DAV_MAX_COPY_FILES) : DEFAULT_MAX_COPY_FILES;
+  if (isDir && srcKeys.length > maxFiles) return text(507, `目录文件过多（超过 ${maxFiles} 个），请分批操作`);
   // COPY 的副本归复制者；MOVE 保持原归属（改名/移动不换主人）。
   const stamp: string | null = move ? null : user.username;
   const stagePrefix = STAGING_PREFIX + crypto.randomUUID() + "/";
+  // 写任何东西之前先确认每个暂存 key 和目标 key 都不超长，免得提交到一半失败
+  const tooLong = (k: string) => new TextEncoder().encode(k).length > MAX_KEY_BYTES;
+  const rels = isDir ? [...srcKeys.map((k) => k.slice(srcPrefix.length)), FOLDER_MARKER] : ["tmp"];
+  if (tooLong(to) || rels.some((r) => tooLong(stagePrefix + r) || (isDir && tooLong(dstPrefix + r)))) return text(400, "路径过长");
 
   // 配额：
   //   - COPY 的净增字节计入复制者和全站；
@@ -503,15 +518,21 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
       return null;
     };
     let refused = null;
-    if (!move) {
-      // 目标 key 本身的旧对象由预留语句自动抵扣，这里只抵扣目录里的其它旧对象
-      const others = oldObjects.filter((o) => o.key !== to && isCounted(o.key));
-      refused = await claim({
-        id: crypto.randomUUID(), key: to, bytes: total, kind: "put", ttl: 600,
-        creditOwner: others.filter((o) => o.customMetadata?.[OWNER_META] === acct.owner).reduce((n, o) => n + o.size, 0),
-        creditSite: others.reduce((n, o) => n + o.size, 0),
-      });
+    if (move) {
+      // 独占源路径（并发 MOVE 同一个源只放行一个）。账户这边只登记移动者自己的
+      // 文件，并抵扣仍在账本里的源：源还在就不多占，源被并发删掉就按全额占。
+      const others = copied.filter((o) => o.customMetadata?.[OWNER_META] !== acct.owner).reduce((n, o) => n + o.size, 0);
+      refused = await claim({ id: crypto.randomUUID(), key: path, bytes: total, kind: "move", ttl: 600, creditOwner: others });
+      if (refused && refused.status !== 503) return text(423, "源正在被另一个移动操作处理，请稍后重试");
     }
+    // 复制，以及"移动到已存在的目录上"（中途失败时源和新内容会并存）：
+    // 按新内容全额预留，不抵扣即将被替换的旧文件——它们未必真的会消失。
+    // 单个文件的覆盖由预留语句按同名旧对象自动抵扣。
+    if (!refused && (!move || (isDir && dstExisted))) {
+      refused = await claim({ id: crypto.randomUUID(), key: to, bytes: total, kind: "put", ttl: 600, creditSite: move ? total : 0 });
+    }
+    // 目标登记：请求中途死掉时，清理任务按它重新清点目标
+    if (!refused) refused = await claim({ id: crypto.randomUUID(), key: to, bytes: 0, kind: "journal", ttl: 600 });
     if (!refused && extra > 0) {
       refused = await claim({ id: crypto.randomUUID(), key: stagePrefix, bytes: extra, kind: "stage", ttl: 600 });
     }
@@ -533,6 +554,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   // 任何账户都列不出、读不到（userCanRead/userCanTraverse 直接拒绝）。
   const staged: string[] = []; // 已写入暂存区、尚未提交的 key
   const committed: string[] = []; // 已提交到最终位置的 key
+  const versions = new Map(srcObjects.map((o) => [o.key, { etag: o.etag, size: o.size }]));
   let committedAll = false; // 全部提交完成之后，失败也不再回滚已提交的文件
   // 成功或失败都一样：把账本同步到 R2 的实际状态（已提交多少记多少），
   // 同步成功才释放预留；同步失败则预留继续占着。
@@ -550,11 +572,11 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     try {
       await deleteKeys(bucket, staged);
     } catch {}
-    // 只有目标本来不存在、且尚未全部提交时，删掉已提交的新文件才是安全的回滚；
-    // 覆盖场景下已提交的文件无法恢复成旧内容，留着比删掉好。
-    if (!dstExisted && !committedAll) {
+    // 尚未全部提交时，删掉本次新建的文件（原来不存在的 key）作为回滚；
+    // 覆盖掉的旧文件无法恢复成旧内容，留着比删掉好。
+    if (!committedAll) {
       try {
-        await deleteKeys(bucket, committed);
+        await deleteKeys(bucket, committed.filter((k) => !oldByKey.has(k)));
       } catch {}
     }
     await settle();
@@ -569,7 +591,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         // 本身是原子的，提交失败时旧文件仍在；临时 key 同样不能放在
         // 目标目录下，理由见 F-6373d0c791）。
         const tmp = stagePrefix + "tmp";
-        if ((await copyObject(bucket, path, tmp, stamp)) !== "ok") return await abort("复制失败，目标未改动");
+        if ((await copyObject(bucket, path, tmp, stamp, undefined, versions.get(path))) !== "ok") return await abort("源在复制期间被修改，目标未改动", 412);
         staged.push(tmp);
         const r = await copyObject(bucket, tmp, to, stamp, conditionFor(to));
         if (r === "conflict") return await lost("目标未改动");
@@ -578,7 +600,8 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         await bucket.delete(tmp);
         staged.splice(staged.indexOf(tmp), 1);
       } else {
-        const r = await copyObject(bucket, path, to, stamp, conditionFor(to));
+        const r = await copyObject(bucket, path, to, stamp, conditionFor(to), versions.get(path));
+        if (r === "changed") return await abort("源在复制期间被修改，目标未改动", 412);
         if (r === "conflict") return await lost("目标未改动");
         if (r !== "ok") return await abort("复制失败，目标未改动");
         committed.push(to);
@@ -593,8 +616,9 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         // 一起删掉（下面的 deleteKeys 用的是完整 keys），等于顺手清理。
         if (isAppleJunkKey(key)) continue;
         const stagedKey = stagePrefix + key.slice(srcPrefix.length);
-        if ((await copyObject(bucket, key, stagedKey, stamp)) !== "ok") {
-          return await abort("复制失败，源和目标均未改动");
+        const r = await copyObject(bucket, key, stagedKey, stamp, undefined, versions.get(key));
+        if (r !== "ok") {
+          return await abort("复制失败，源和目标均未改动", r === "changed" ? 412 : 507);
         }
         staged.push(stagedKey);
       }

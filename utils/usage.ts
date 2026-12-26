@@ -55,7 +55,7 @@ const DDL = [
     id       TEXT PRIMARY KEY,
     owner    TEXT NOT NULL,
     rkey     TEXT NOT NULL,
-    kind     TEXT NOT NULL,        -- 'put' | 'mp' | 'stage'
+    kind     TEXT NOT NULL,        -- 'put' | 'mp' | 'stage' | 'move' | 'journal'
     bytes    INTEGER NOT NULL,
     credit_owner INTEGER NOT NULL DEFAULT 0, -- 目录复制覆盖旧目标时的抵扣
     credit_site  INTEGER NOT NULL DEFAULT 0,
@@ -428,14 +428,21 @@ function reserveSql(fromParts: boolean): string {
     ? `MAX(COALESCE((SELECT declared FROM usage_reservations WHERE id = ?1), 0), (SELECT COALESCE(SUM(size), 0) FROM usage_parts WHERE id = ?1))`
     : `?4`;
   const active = `r.expires > ?6 AND r.id <> ?1`;
+  // 抵扣分三类：mp 分片与旧对象并存占空间，不抵扣；move 抵扣"源还在账本里的字节"
+  // （源被并发删掉后，这笔预留就按全额占额度）；其余抵扣同名旧对象。
+  const cls = (k: string) => `(CASE WHEN ${k} IN ('mp', 'move') THEN ${k} ELSE 'put' END)`;
   // 一个 scope 的"增量 ≤ 0 或 放得下"
   const fits = (mine: string, objOwner: string, credit: string, newCredit: string, counter: string, limit: string) => {
-    const L = (keyExpr: string) => `COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = ${keyExpr} AND o.present = 1${objOwner}), 0)`;
-    const others = `COALESCE((SELECT SUM(MAX(r.bytes - r.${credit}, 0)) FROM usage_reservations r WHERE r.rkey = ?3 AND ${active}${mine}), 0)`;
-    const delta = `(MAX(${others} + MAX(${B} - ${newCredit}, 0) - ${L("?3")}, 0) - MAX(${others} - ${L("?3")}, 0))`;
+    const L = (keyExpr: string, kindExpr: string) => `(CASE ${kindExpr}
+      WHEN 'mp' THEN 0
+      WHEN 'move' THEN COALESCE((SELECT SUM(o.bytes) FROM usage_objects o
+        WHERE (o.key = ${keyExpr} OR (o.key >= ${keyExpr} || '/' AND o.key < ${keyExpr} || '0')) AND o.present = 1${objOwner}), 0)
+      ELSE COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = ${keyExpr} AND o.present = 1${objOwner}), 0) END)`;
+    const others = `COALESCE((SELECT SUM(MAX(r.bytes - r.${credit}, 0)) FROM usage_reservations r WHERE r.rkey = ?3 AND ${cls("r.kind")} = ${cls("?10")} AND ${active}${mine}), 0)`;
+    const delta = `(MAX(${others} + MAX(${B} - ${newCredit}, 0) - ${L("?3", "?10")}, 0) - MAX(${others} - ${L("?3", "?10")}, 0))`;
     const used = `(COALESCE((SELECT bytes FROM usage_counters WHERE ${counter}), 0)
-      + COALESCE((SELECT SUM(MAX(g.b - ${L("g.rkey")}, 0)) FROM (SELECT r.rkey, SUM(MAX(r.bytes - r.${credit}, 0)) AS b
-          FROM usage_reservations r WHERE ${active}${mine} GROUP BY r.rkey) g), 0))`;
+      + COALESCE((SELECT SUM(MAX(g.b - ${L("g.rkey", "g.c")}, 0)) FROM (SELECT r.rkey, ${cls("r.kind")} AS c, SUM(MAX(r.bytes - r.${credit}, 0)) AS b
+          FROM usage_reservations r WHERE ${active}${mine} GROUP BY r.rkey, c) g), 0))`;
     return `(${delta} <= 0 OR ${limit} IS NULL OR (?11 = 1 AND ${used} + ${delta} <= ${limit}))`;
   };
   const userLimit = `(CASE WHEN ?7 = 1 THEN NULL ELSE COALESCE((SELECT bytes FROM usage_quotas WHERE owner = ?2), ?8) END)`;
@@ -445,6 +452,8 @@ function reserveSql(fromParts: boolean): string {
       AND ${fits("", "", "credit_site", "?15", "scope = 'site' AND k = ''", "?9")}
       AND (?10 <> 'mp' OR EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)
            OR (SELECT COUNT(*) FROM usage_reservations r WHERE r.owner = ?2 AND r.kind = 'mp' AND ${active}) < ?12)
+      AND (?10 <> 'move' OR NOT EXISTS (SELECT 1 FROM usage_reservations r WHERE r.kind = 'move' AND ${active}
+           AND (r.rkey = ?3 OR substr(?3, 1, length(r.rkey) + 1) = r.rkey || '/' OR substr(r.rkey, 1, length(?3) + 1) = ?3 || '/')))
     ON CONFLICT(id) DO UPDATE SET bytes = excluded.bytes, expires = excluded.expires,
         credit_owner = excluded.credit_owner, credit_site = excluded.credit_site
       WHERE usage_reservations.owner = excluded.owner AND usage_reservations.rkey = excluded.rkey`;
@@ -454,7 +463,9 @@ export interface ReserveParams {
   id: string;
   key: string;
   bytes: number;
-  kind: "put" | "mp" | "stage";
+  // move：MOVE 对源路径的独占登记；journal：COPY/MOVE 目标的登记（0 字节），
+  // 请求中途死掉时清理任务凭它重新清点
+  kind: "put" | "mp" | "stage" | "move" | "journal";
   ttl: number;
   declared?: number;
   creditOwner?: number;
@@ -489,7 +500,7 @@ async function explain(a: Acct, p: ReserveParams): Promise<Refusal> {
   if (limit !== null) {
     const used =
       (await one("SELECT bytes AS v FROM usage_counters WHERE scope = 'owner' AND k = ?1", a.owner)) +
-      (await one("SELECT COALESCE(SUM(bytes), 0) AS v FROM usage_reservations WHERE owner = ?1 AND expires > ?2 AND id <> ?3", a.owner, now, p.id));
+      (await one("SELECT COALESCE(SUM(bytes), 0) AS v FROM usage_reservations WHERE owner = ?1 AND kind <> 'move' AND expires > ?2 AND id <> ?3", a.owner, now, p.id));
     if (used + needed > limit) {
       return {
         ok: false, status: 507,
@@ -727,6 +738,21 @@ export async function sweepMultipart(bucket: any, db: any, env: any, limit = 20,
 
 const stagingScanAt = new WeakMap<object, number>();
 
+// held.key 本身以及它下面的所有对象（R2 现有的 + 账本里记着的）
+async function resyncTree(bucket: any, db: any, held: Held): Promise<void> {
+  const keys = [held.key];
+  let cursor: string | undefined;
+  for (let page = 0; page < SCAN_PAGES_PER_CALL; page++) {
+    const list: any = await bucket.list({ prefix: held.key + "/", cursor });
+    for (const o of list.objects) keys.push(o.key);
+    if (!list.truncated) break;
+    cursor = list.cursor;
+  }
+  const known: any = await db.prepare("SELECT key FROM usage_objects WHERE key >= ?1 || '/' AND key < ?1 || '0'").bind(held.key).all();
+  for (const r of (known.results || []) as any[]) keys.push(r.key);
+  await syncKeys(bucket, db, keys, [held]);
+}
+
 async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Promise<void> {
   try {
     await sweepMultipart(bucket, db, env, 3, SWEEP_GRACE);
@@ -738,6 +764,9 @@ async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Pr
       if (keys.length) await bucket.delete(keys);
       await syncKeys(bucket, db, keys, list.truncated ? [] : [{ id: r.id, key: r.rkey }]);
     }
+    // 中途死掉的写入 / COPY / MOVE：按登记的路径重新清点 R2，清点成功才撤销登记
+    const lapsed: any = await db.prepare("SELECT id, rkey FROM usage_reservations WHERE kind IN ('put', 'move', 'journal') AND expires <= ?1 LIMIT 5").bind(nowSec()).all();
+    for (const r of (lapsed.results || []) as any[]) await resyncTree(bucket, db, { id: r.id, key: r.rkey });
     // 没有登记的陈旧暂存对象（老版本遗留）：每个 isolate 最多 10 分钟查一次
     if ((stagingScanAt.get(db) || 0) < nowSec() - 600) {
       stagingScanAt.set(db, nowSec());
@@ -792,8 +821,8 @@ export async function readMeta(db: any): Promise<Record<string, string>> {
 
 export async function pendingByOwner(db: any): Promise<Map<string, number>> {
   const res = await db
-    .prepare(`SELECT g.owner AS owner, SUM(MAX(g.b - COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = g.rkey AND o.present = 1 AND o.owner = g.owner), 0), 0)) AS b
-      FROM (SELECT owner, rkey, SUM(MAX(bytes - credit_owner, 0)) AS b FROM usage_reservations WHERE expires > ?1 AND kind <> 'stage' GROUP BY owner, rkey) g
+    .prepare(`SELECT g.owner AS owner, SUM(MAX(g.b - CASE g.c WHEN 'mp' THEN 0 ELSE COALESCE((SELECT o.bytes FROM usage_objects o WHERE o.key = g.rkey AND o.present = 1 AND o.owner = g.owner), 0) END, 0)) AS b
+      FROM (SELECT owner, rkey, CASE kind WHEN 'mp' THEN 'mp' ELSE 'put' END AS c, SUM(MAX(bytes - credit_owner, 0)) AS b FROM usage_reservations WHERE expires > ?1 AND kind NOT IN ('stage', 'move') GROUP BY owner, rkey, c) g
       GROUP BY g.owner`)
     .bind(nowSec())
     .all();

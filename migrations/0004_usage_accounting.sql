@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS usage_reservations (
   id       TEXT PRIMARY KEY,
   owner    TEXT NOT NULL,
   rkey     TEXT NOT NULL,
-  kind     TEXT NOT NULL,        -- 'put' | 'mp' | 'stage'
+  kind     TEXT NOT NULL,        -- 'put' | 'mp' | 'stage' | 'move' | 'journal'
   bytes    INTEGER NOT NULL,
   credit_owner INTEGER NOT NULL DEFAULT 0, -- 目录复制覆盖旧目标时的抵扣
   credit_site  INTEGER NOT NULL DEFAULT 0,
