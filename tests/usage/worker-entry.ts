@@ -7,11 +7,13 @@ import * as children from "@/functions/api/children/[[path]]";
 import * as d1auth from "@/utils/d1auth";
 
 // fault injection for R2: failput=<key>; putdelay=<ms>; deldelay=<ms>; abortfail
+const ops = { list: 0, head: 0 }; // R2 operations seen while a hook (e.g. "count") is set
 function wrapBucket(b: any, hooks: string[]) {
   const val = (n: string) => hooks.find((h) => h.startsWith(n + "="))?.slice(n.length + 1);
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
-    head: (...a: any[]) => b.head(...a), get: (...a: any[]) => b.get(...a), list: (...a: any[]) => b.list(...a),
+    head: (...a: any[]) => { ops.head++; return b.head(...a); }, get: (...a: any[]) => b.get(...a),
+    list: (...a: any[]) => { ops.list++; return b.list(...a); },
     createMultipartUpload: (...a: any[]) => b.createMultipartUpload(...a),
     resumeMultipartUpload: (k: string, id: string) => {
       const mp = b.resumeMultipartUpload(k, id);
@@ -73,6 +75,10 @@ export default {
       h.set("content-length", forced);
       const real = request;
       request = new Proxy(real, { get: (t: any, k) => (k === "headers" ? h : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
+    }
+    if (new URL(request.url).pathname === "/__ops") {
+      const seen = { ...ops }; ops.list = 0; ops.head = 0;
+      return Response.json(seen);
     }
     const url = new URL(request.url);
     const segs = url.pathname.split("/").filter(Boolean);

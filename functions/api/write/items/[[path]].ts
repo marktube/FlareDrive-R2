@@ -108,9 +108,12 @@ export async function onRequestPostCreateMultipart(context) {
     const raw = request.headers.get("fd-size") || "";
     const declared = /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : 0;
     const r = await reserveMultipart(acct, multipartUpload.uploadId, path, declared);
-    if (isRefusal(r)) {
+    // 登记写不进去（记账库故障，fail-open）的上传之后一律会被归属检查拒绝，这里就不开
+    if (isRefusal(r) || !(r as any).id) {
       try { await multipartUpload.abort(); } catch {}
-      return refusalResponse(r);
+      return isRefusal(r)
+        ? refusalResponse(r)
+        : new Response("暂时无法登记分片上传，请稍后重试", { status: 503 });
     }
   }
 
@@ -285,6 +288,7 @@ export async function onRequestPost(context) {
 async function checkBinding(acct: any, uploadId: string, path: string): Promise<Response | null> {
   const b = await uploadBinding(acct, uploadId, path);
   if (b === "elsewhere") return new Response("分片上传与账户或目标不符", { status: 403 });
+  if (b === "unknown") return new Response("没有这个分片上传的登记（可能已结束），请重新上传", { status: 409 });
   if (b === "error") return new Response("暂时无法核对分片上传归属，请稍后重试", { status: 503 });
   return null;
 }

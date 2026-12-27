@@ -251,24 +251,36 @@ function keyCmp(a: string, b: string): number {
   return x.length - y.length;
 }
 
-// 读 R2 现状。少量 key 逐个 head；多个（已按 keyCmp 排序的）key 只列它们所在的区间。
+// 读 R2 现状（keys 已按 keyCmp 排序）。R2 调用次数只取决于 key 的个数，和桶多大无关：
+// 从下一个待查 key 之前开始列一页，页尾之前的 key 全部有了结论（列过去了还没见到就是
+// 不存在）；一页只解决了不到 3 个，接下来 8 个改用逐个 head。每轮调用 ≤ ⌊9n/8⌋+1。
+const PRODUCTIVE = 3;
+const HEAD_RUN = 8;
 async function currentRows(bucket: any, keys: string[]): Promise<Row[]> {
-  if (keys.length <= 8) return await Promise.all(keys.map(async (k) => rowOf(k, await bucket.head(k))));
-  let prefix = keys[0];
-  for (const k of keys) while (!k.startsWith(prefix)) prefix = prefix.slice(0, -1);
-  const want = new Set(keys);
-  const last = keys[keys.length - 1];
-  const found = new Map<string, any>();
-  let cursor: string | undefined;
-  for (;;) {
-    const before = Array.from(keys[0]).slice(0, -1).join("");
-    const list: any = await bucket.list({ prefix, cursor, startAfter: cursor ? undefined : before || undefined, include: ["customMetadata"] });
-    for (const o of list.objects || []) if (want.has(o.key)) found.set(o.key, o);
+  const rows: Row[] = [];
+  const heads = async (count: number) => {
+    const part = keys.slice(rows.length, rows.length + count);
+    rows.push(...(await Promise.all(part.map(async (k) => rowOf(k, await bucket.head(k))))));
+  };
+  while (rows.length < keys.length) {
+    if (keys.length - rows.length <= HEAD_RUN) {
+      await heads(HEAD_RUN);
+      break;
+    }
+    // 去掉末字符得到一个排在该 key 之前的起点
+    const before = Array.from(keys[rows.length]).slice(0, -1).join("");
+    const list: any = await bucket.list({ startAfter: before || undefined, include: ["customMetadata"] });
+    const found = new Map<string, any>((list.objects || []).map((o: any) => [o.key, o]));
     const tail = list.objects?.length ? list.objects[list.objects.length - 1].key : null;
-    if (!list.truncated || (tail !== null && keyCmp(tail, last) >= 0)) break;
-    cursor = list.cursor;
+    let resolved = 0;
+    while (rows.length < keys.length && (!list.truncated || (tail !== null && keyCmp(keys[rows.length], tail) <= 0))) {
+      const k = keys[rows.length];
+      rows.push(rowOf(k, found.get(k) || null));
+      resolved++;
+    }
+    if (resolved < PRODUCTIVE) await heads(HEAD_RUN);
   }
-  return keys.map((k) => rowOf(k, found.get(k) || null));
+  return rows;
 }
 
 async function markDirtyDb(db: any): Promise<void> {
@@ -640,11 +652,13 @@ export async function guardedPut(
 export const mpId = (uploadId: string) => "mp:" + uploadId;
 
 // 预留绑定"账户 + 目标 key"：别人、或用错 key 的请求不能续期/完成/释放它
-// 归属检查是鉴权：查不到就拒绝（503），不跟随配额的 fail-open。
-export async function uploadBinding(a: Acct, uploadId: string, key: string): Promise<"ok" | "elsewhere" | "error"> {
+// 归属检查是鉴权：没有登记（"unknown"）或查不到（"error"）都拒绝，不跟随配额的 fail-open。
+// 没登记的上传无从知道是谁开的，放行就等于让别人接手它。
+export async function uploadBinding(a: Acct, uploadId: string, key: string): Promise<"ok" | "elsewhere" | "unknown" | "error"> {
   try {
     const r: any = await a.db.prepare("SELECT owner, rkey FROM usage_reservations WHERE id = ?1").bind(mpId(uploadId)).first();
-    return !!r && (r.rkey !== key || r.owner !== a.owner) ? "elsewhere" : "ok";
+    if (!r) return "unknown";
+    return r.rkey !== key || r.owner !== a.owner ? "elsewhere" : "ok";
   } catch (e) {
     console.error("[usage] 分片归属检查失败，拒绝请求：", e);
     return "error";
