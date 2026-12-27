@@ -21,7 +21,7 @@
 
     <!-- 登录/用户模态框 -->
     <div v-if="showModal" class="modal-overlay" @click="closeModal">
-      <div class="modal-content" @click.stop>
+      <div class="modal-content" :class="{ 'usage-modal': usageOpen }" @click.stop>
         <div class="modal-header">
           <h3>{{ showChangePasswordForm ? '修改密码' : (isLoggedIn && showUsage ? '存储用量' : (isLoggedIn ? '用户管理' : '登录')) }}</h3>
           <button class="close-button" @click="closeModal">&times;</button>
@@ -51,42 +51,53 @@
             <div v-if="usageLoading">加载中...</div>
             <div v-else-if="usageError" class="error-message">{{ usageError }}</div>
             <div v-else-if="usage && usage.enabled === false">{{ usage.message }}</div>
-            <template v-else-if="usage">
+            <template v-else-if="usageView">
               <div v-if="!usage.initialized" class="usage-note">用量统计尚未完成初始化（对象过多或正在回填），数字可能不完整。</div>
-              <p class="usage-line"><b>我的用量</b>：{{ fmtBytes(usage.me.bytes) }}（{{ usage.me.files }} 个文件）
-                <span v-if="usage.me.quota !== null && usage.me.quota !== undefined"> / 配额 {{ fmtBytes(usage.me.quota) }}</span>
-                <span v-else-if="usage.me.exempt"> · 管理员不受个人配额限制</span>
-                <span v-else> · 无个人配额</span>
-                <span v-if="usage.me.pending"> · 上传中预留 {{ fmtBytes(usage.me.pending) }}</span>
-              </p>
-              <div v-if="usage.me.quota" class="usage-bar"><div class="usage-fill" :style="{ width: Math.min(100, usage.me.bytes * 100 / usage.me.quota) + '%' }"></div></div>
-              <template v-if="usage.dirs && usage.dirs.length">
-                <p class="usage-line"><b>我可以查看的目录</b></p>
-                <table class="usage-table"><tbody>
-                  <tr v-for="d in usage.dirs" :key="d.name"><td>{{ d.name || '（根目录文件）' }}</td><td>{{ fmtBytes(d.bytes) }}</td><td>{{ d.files }} 个文件</td></tr>
-                </tbody></table>
-              </template>
-              <template v-if="usage.site">
-                <p class="usage-line"><b>全站</b>：{{ fmtBytes(usage.site.bytes) }}（{{ usage.site.files }} 个文件）
-                  · 免费额度 {{ fmtBytes(usage.site.freeTier) }}<span v-if="usage.site.ceiling"> · 写入上限 {{ fmtBytes(usage.site.ceiling) }}</span><span v-else> · 未设写入上限</span></p>
-                <div class="usage-bar"><div class="usage-fill" :style="{ width: Math.min(100, usage.site.bytes * 100 / usage.site.freeTier) + '%' }"></div></div>
-                <p class="usage-line"><b>各账户</b></p>
-                <table class="usage-table"><tbody>
-                  <tr v-for="o in usage.owners" :key="o.owner"><td>{{ o.owner || '（未归属的旧文件）' }}</td><td>{{ fmtBytes(o.bytes) }}</td><td>{{ o.files }} 个</td><td>{{ o.quota === null ? '无配额' : '配额 ' + fmtBytes(o.quota) }}</td></tr>
-                </tbody></table>
-                <p class="usage-line"><b>各顶层目录</b></p>
-                <table class="usage-table"><tbody>
-                  <tr v-for="t in usage.tops" :key="t.name"><td>{{ t.name === '' ? '（根目录文件）' : (t.name === '_$flaredrive$' ? '（缩略图）' : t.name) }}</td><td>{{ fmtBytes(t.bytes) }}</td><td>{{ t.files }} 个</td></tr>
-                </tbody></table>
-                <p class="usage-line">
-                  <button class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(false)">检查漂移</button>
-                  <button class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(true)">对账并修正</button>
-                </p>
-                <p v-if="usage.meta && usage.meta.dirty" class="usage-note">计数器可能有偏差，建议对账。</p>
-                <p v-if="usageMessage" class="usage-note">{{ usageMessage }}</p>
-              </template>
+
+              <!-- 全站（仅管理员：服务端只给管理员返回 site） -->
+              <section v-if="usageView.site" class="usage-hero">
+                <div class="usage-headline">{{ usageView.site.headline }}</div>
+                <div class="usage-sub">{{ usageView.site.sub }}</div>
+                <div class="usage-segments" role="img" :aria-label="usageView.site.sub">
+                  <span v-for="seg in usageView.site.legend" :key="seg.key" :style="{ width: seg.width + '%', background: seg.color }" :title="seg.label + ' ' + fmtBytes(seg.bytes)"></span>
+                </div>
+                <ul class="usage-legend">
+                  <li v-for="seg in usageView.site.legend" :key="seg.key">
+                    <i class="usage-dot" :style="{ background: seg.color }"></i>
+                    <span class="usage-name">{{ seg.label }}</span>
+                    <span class="usage-size">{{ fmtBytes(seg.bytes) }}</span>
+                  </li>
+                </ul>
+                <div class="usage-sub">{{ usage.site.files }} 个文件 · 免费额度 {{ fmtBytes(usage.site.freeTier) }}</div>
+              </section>
+
+              <!-- 我的用量 -->
+              <section class="usage-card">
+                <div class="usage-row">
+                  <b class="usage-name">我的用量</b>
+                  <span class="usage-size">{{ fmtBytes(usage.me.bytes) }}<template v-if="usageView.hasQuota"> / 配额 {{ fmtBytes(usage.me.quota) }}</template></span>
+                </div>
+                <div v-if="usage.me.quota" class="usage-bar"><div class="usage-fill" :style="{ width: Math.min(100, usage.me.bytes * 100 / usage.me.quota) + '%' }"></div></div>
+                <div class="usage-sub">{{ usage.me.files }} 个文件<template v-if="!usageView.hasQuota"> · {{ usage.me.exempt ? '管理员不受个人配额限制' : '无个人配额' }}</template><template v-if="usage.me.pending"> · 上传中预留 {{ fmtBytes(usage.me.pending) }}</template></div>
+                <div v-if="usageView.legacyHint" class="usage-sub">目录大小含他人文件和未归属账户的历史文件，个人用量只计本账户上传的文件。</div>
+              </section>
+
+              <!-- 明细（默认收起；非管理员默认展开自己的目录） -->
+              <details v-for="sec in usageView.sections" :key="sec.id" class="usage-section" :open="sec.open">
+                <summary><span class="usage-name">{{ sec.title }}</span><span class="usage-size">{{ sec.summary }}</span></summary>
+                <ul class="usage-list">
+                  <li v-for="r in sec.rows" :key="r.key">
+                    <div class="usage-row">
+                      <span class="usage-name">{{ r.label }}</span>
+                      <span class="usage-size">{{ fmtBytes(r.bytes) }}</span>
+                    </div>
+                    <div class="usage-thin"><div :style="{ width: r.share + '%' }"></div></div>
+                    <div class="usage-sub">{{ r.detail }}</div>
+                  </li>
+                </ul>
+                <div v-if="sec.zeroNote" class="usage-sub">{{ sec.zeroNote }}</div>
+              </details>
             </template>
-            <div class="form-actions"><button type="button" @click="closeUsage" class="cancel-button">返回</button></div>
           </div>
 
           <!-- 修改密码表单 -->
@@ -163,6 +174,19 @@
             </div>
           </form>
           <div v-if="loginError" class="error-message">{{ loginError }}</div>
+        </div>
+        <div v-if="usageOpen" class="usage-footer">
+          <template v-if="usage && usage.site && !usageLoading && !usageError">
+            <div v-if="usage.meta && usage.meta.dirty" class="usage-note">计数器可能有偏差，建议对账。</div>
+            <div v-if="usageMessage" class="usage-note">{{ usageMessage }}</div>
+          </template>
+          <div class="usage-actions">
+            <template v-if="usage && usage.site && !usageLoading && !usageError">
+              <button type="button" class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(false)">检查漂移</button>
+              <button type="button" class="switch-user-button" :disabled="usageBusy" @click="usageReconcile(true)">对账并修正</button>
+            </template>
+            <button type="button" @click="closeUsage" class="cancel-button">返回</button>
+          </div>
         </div>
       </div>
     </div>
@@ -976,6 +1000,73 @@ export default {
   }),
 
   computed: {
+    usageOpen() {
+      return this.isLoggedIn && this.showUsage && !this.showChangePasswordForm;
+    },
+    // 把 /api/usage 的返回整理成面板要画的东西。全站部分只来自 usage.site/tops/owners，
+    // 服务端只给管理员返回这几项。
+    usageView() {
+      const u = this.usage;
+      if (!u || !u.me) return null;
+      const label = (name) => name === '' ? '（根目录文件）' : (name === '_$flaredrive$' ? '（缩略图）' : name);
+      const sum = (list) => list.reduce((n, x) => n + x.bytes, 0);
+      const share = (bytes, total) => total > 0 ? Math.min(100, bytes * 100 / total) : 0;
+      const dirSection = (id, title, list, open) => {
+        const total = sum(list);
+        return {
+          id, title, open,
+          summary: `${list.length} 项 · ${this.fmtBytes(total)}`,
+          rows: list.map((d) => ({ key: d.name, label: label(d.name), bytes: d.bytes, share: share(d.bytes, total), detail: `${d.files} 个文件` })),
+        };
+      };
+
+      const sections = [];
+      const dirs = u.dirs || [];
+      if (dirs.length) sections.push(dirSection('dirs', '我可以查看的目录', dirs, !u.site));
+      let site = null;
+      if (u.site) {
+        const owners = u.owners || [];
+        const tops = u.tops || [];
+        const ownerTotal = sum(owners);
+        const active = owners.filter((o) => o.bytes > 0 || o.pending > 0 || o.files > 0);
+        const idle = owners.length - active.length;
+        sections.push({
+          id: 'owners', title: '各账户', open: false,
+          summary: `${owners.filter((o) => o.owner).length} 个账户 · ${this.fmtBytes(ownerTotal)}`,
+          rows: active.map((o) => ({
+            key: o.owner, label: o.owner || '（未归属的旧文件）', bytes: o.bytes, share: share(o.bytes, ownerTotal),
+            detail: `${o.files} 个文件` + (o.owner ? (o.quota === null ? ' · 无配额' : ' · 配额 ' + this.fmtBytes(o.quota)) : '') + (o.pending ? ' · 上传中预留 ' + this.fmtBytes(o.pending) : ''),
+          })),
+          zeroNote: idle ? `其余 ${idle} 个账户：0 B` : '',
+        });
+        sections.push(dirSection('tops', '各顶层目录', tops, false));
+
+        const used = u.site.bytes;
+        const ceiling = u.site.ceiling;
+        const limit = ceiling || u.site.freeTier;
+        const scale = Math.max(limit, used);
+        const colors = ['#4CAF50', '#2196F3', '#FF9800', '#9C27B0', '#00BCD4'];
+        const nonEmpty = tops.filter((t) => t.bytes > 0);
+        // 最多 5 个目录单独着色；更小的（以及占比不到 1% 的）并成“其余”
+        const big = nonEmpty.filter((t, i) => i < colors.length && t.bytes >= scale * 0.01);
+        const rest = nonEmpty.filter((t) => !big.includes(t));
+        const legend = big.map((t, i) => ({ key: 'd:' + t.name, label: label(t.name), bytes: t.bytes, color: colors[i] }));
+        if (rest.length) legend.push({ key: 'rest', label: `其余 ${rest.length} 项`, bytes: sum(rest), color: '#9e9e9e' });
+        legend.push({ key: 'free', label: ceiling ? '剩余' : '免费额度剩余', bytes: Math.max(0, limit - used), color: '#e6e6e6' });
+        legend.forEach((seg) => { seg.width = share(seg.bytes, scale); });
+        const percent = limit > 0 ? (used * 100 / limit).toFixed(used * 100 / limit >= 10 ? 0 : 1) : '0';
+        site = {
+          legend,
+          headline: !ceiling ? `已用 ${this.fmtBytes(used)}` : (used > ceiling ? `超出上限 ${this.fmtBytes(used - ceiling)}` : `还剩 ${this.fmtBytes(ceiling - used)}`),
+          sub: ceiling
+            ? `全站已用 ${this.fmtBytes(used)} / 写入上限 ${this.fmtBytes(ceiling)}（${percent}%）`
+            : `未设写入上限 · 占免费额度 ${percent}%`,
+        };
+      }
+      const hasQuota = u.me.quota !== null && u.me.quota !== undefined;
+      const dirTotal = sum(dirs);
+      return { site, sections, hasQuota, legacyHint: !u.site && dirTotal > 0 && u.me.bytes < dirTotal / 2 };
+    },
     filteredFiles() {
       // 如果有搜索词且有搜索结果，显示搜索结果
       if (this.search && this.searchResults.length > 0) {
@@ -3778,12 +3869,45 @@ export default {
 </script>
 
 <style>
-.usage-panel .usage-line { margin: 8px 0; }
-.usage-panel .usage-note { color: #b26a00; margin: 8px 0; font-size: 13px; }
-.usage-panel .usage-bar { height: 8px; border-radius: 4px; background: rgba(128,128,128,.25); overflow: hidden; }
+/* 存储用量弹窗：限高，只有中间滚动；标题和底部按钮始终可见 */
+.modal-content.usage-modal { display: flex; flex-direction: column; max-width: 480px; max-height: 90vh; max-height: 90dvh; overflow: hidden; }
+.usage-modal .modal-header { flex: none; padding-bottom: 12px; }
+.usage-modal .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 14px 20px; }
+.usage-footer { flex: none; border-top: 1px solid #eee; padding: 10px 20px 14px; }
+.usage-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.usage-actions button { padding: 8px 14px; }
+.usage-actions button:disabled { opacity: .5; cursor: default; }
+@media (max-width: 420px) {
+  .usage-modal .modal-header { padding-top: 14px; padding-bottom: 8px; }
+  .usage-footer { padding: 8px 12px 10px; }
+  .usage-actions { gap: 6px; }
+  .usage-actions button { padding: 7px 10px; font-size: 13px; }
+}
+.usage-panel { color: #333; font-size: 13px; }
+.usage-panel ul { list-style: none; margin: 0; padding: 0; }
+.usage-panel .usage-note, .usage-footer .usage-note { color: #b26a00; margin: 0 0 8px; font-size: 13px; }
+.usage-panel .usage-headline { font-size: 30px; font-weight: 600; line-height: 1.2; }
+.usage-panel .usage-sub { color: #777; font-size: 12px; margin-top: 2px; }
+.usage-panel .usage-segments { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #e6e6e6; margin: 10px 0 8px; }
+.usage-panel .usage-segments span { display: block; height: 100%; }
+.usage-panel .usage-legend li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.usage-panel .usage-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; }
+.usage-panel .usage-row, .usage-panel summary { display: flex; align-items: baseline; gap: 8px; }
+.usage-panel .usage-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-panel .usage-size { flex: none; font-variant-numeric: tabular-nums; }
+.usage-panel .usage-card { background: #f8f9fa; border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
+.usage-panel .usage-hero + .usage-card { margin-top: 10px; }
+.usage-panel .usage-bar { height: 6px; border-radius: 3px; background: #e6e6e6; overflow: hidden; margin: 6px 0 2px; }
 .usage-panel .usage-fill { height: 100%; background: #4CAF50; }
-.usage-panel .usage-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.usage-panel .usage-table td { padding: 3px 6px; border-bottom: 1px solid rgba(128,128,128,.2); }
+.usage-panel .usage-section { border-top: 1px solid #eee; margin-top: 10px; }
+.usage-panel summary { cursor: pointer; padding: 10px 0 4px; font-weight: 600; list-style: none; }
+.usage-panel summary::-webkit-details-marker { display: none; }
+.usage-panel summary::before { content: '▸'; color: #999; }
+.usage-panel details[open] > summary::before { content: '▾'; }
+.usage-panel summary .usage-size { font-weight: 400; color: #777; }
+.usage-panel .usage-list li { padding: 6px 0; }
+.usage-panel .usage-thin { height: 3px; border-radius: 2px; background: #eee; margin-top: 3px; }
+.usage-panel .usage-thin div { height: 100%; border-radius: 2px; background: #4CAF50; }
 
 /* 剪切中的文件/文件夹：置灰，提示“待移动”；粘贴或取消后恢复 */
 .cut-file {
