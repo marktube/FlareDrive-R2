@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS usage_parts (
   PRIMARY KEY (id, part)
 );
 
+CREATE TABLE IF NOT EXISTS usage_part_tags (
+  id   TEXT NOT NULL,
+  part INTEGER NOT NULL,
+  etag TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  PRIMARY KEY (id, part, etag)
+);
+
 CREATE TABLE IF NOT EXISTS usage_quotas (owner TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);

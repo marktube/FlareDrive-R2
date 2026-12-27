@@ -553,6 +553,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   // 无权的用户能在提交前（或清理失败后）直接读到源文件内容。内部前缀
   // 任何账户都列不出、读不到（userCanRead/userCanTraverse 直接拒绝）。
   const staged: string[] = []; // 已写入暂存区、尚未提交的 key
+  const allStaged: string[] = []; // 用过的全部暂存 key：结束时一起从账本里清掉
   const committed: string[] = []; // 已提交到最终位置的 key
   const versions = new Map(srcObjects.map((o) => [o.key, { etag: o.etag, size: o.size }]));
   let committedAll = false; // 全部提交完成之后，失败也不再回滚已提交的文件
@@ -565,7 +566,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     try {
       leftovers = (await bucket.list({ prefix: stagePrefix, limit: 1000 })).objects.map((o) => o.key);
     } catch {}
-    const ok = await syncKeys(bucket, acct.db, [...committed, ...staleDeleted, to, ...leftovers]);
+    const ok = await syncKeys(bucket, acct.db, [...committed, ...staleDeleted, to, ...allStaged, ...leftovers]);
     if (ok) await syncKeys(bucket, acct.db, move ? srcKeys : [], held);
   };
   const abort = async (msg: string, status = 507): Promise<Response> => {
@@ -593,6 +594,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         const tmp = stagePrefix + "tmp";
         if ((await copyObject(bucket, path, tmp, stamp, undefined, versions.get(path))) !== "ok") return await abort("源在复制期间被修改，目标未改动", 412);
         staged.push(tmp);
+        allStaged.push(tmp);
         const r = await copyObject(bucket, tmp, to, stamp, conditionFor(to));
         if (r === "conflict") return await lost("目标未改动");
         if (r !== "ok") return await abort("复制失败，目标未改动");
@@ -621,11 +623,13 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
           return await abort("复制失败，源和目标均未改动", r === "changed" ? 412 : 507);
         }
         staged.push(stagedKey);
+        allStaged.push(stagedKey);
       }
       // 源目录没有显式标记时，给目标补一个，保证空目录也能显示
       if (!keys.includes(srcPrefix + FOLDER_MARKER)) {
         await bucket.put(stagePrefix + FOLDER_MARKER, new Uint8Array(0));
         staged.push(stagePrefix + FOLDER_MARKER);
+        allStaged.push(stagePrefix + FOLDER_MARKER);
       }
       // 阶段二：逐个提交到最终位置（提交完成后删除暂存副本）
       for (const stagedKey of [...staged]) {

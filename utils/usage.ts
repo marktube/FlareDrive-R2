@@ -71,6 +71,14 @@ const DDL = [
     size INTEGER NOT NULL,
     PRIMARY KEY (id, part)
   )`,
+  // R2 确认收下的分片：etag → 大小。完成时只认这里有记录的 (分片号, etag)
+  `CREATE TABLE IF NOT EXISTS usage_part_tags (
+    id   TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    etag TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (id, part, etag)
+  )`,
   `CREATE TABLE IF NOT EXISTS usage_quotas (owner TEXT PRIMARY KEY, bytes INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
 ];
@@ -274,7 +282,8 @@ export interface Held { id: string; key: string }
 const releaseStmts = (db: any, held: Held[]): any[] =>
   held.flatMap((h) => [
     db.prepare("DELETE FROM usage_reservations WHERE id = ?1 AND rkey = ?2").bind(h.id, h.key),
-    db.prepare("DELETE FROM usage_parts WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)").bind(h.id),
+    ...["usage_parts", "usage_part_tags"].map((t) =>
+      db.prepare(`DELETE FROM ${t} WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)`).bind(h.id)),
   ]);
 
 // 把账本同步到 R2 现状，并（在同一事务里）删掉 done 里的预留。
@@ -389,10 +398,10 @@ export interface Acct {
 
 export interface Refusal {
   ok: false;
-  status: 429 | 507 | 503;
+  status: 409 | 429 | 507 | 503;
   body: {
     error: string;
-    code: "quota_exceeded" | "accounting_unavailable" | "accounting_initializing" | "too_many_uploads";
+    code: "quota_exceeded" | "accounting_unavailable" | "accounting_initializing" | "too_many_uploads" | "parts_unrecorded";
     scope?: "user" | "site";
     used?: number;
     limit?: number;
@@ -423,8 +432,13 @@ function degraded(a: Acct, e: unknown, what: string): Reserved | Refusal {
 
 // ?1 id ?2 owner ?3 rkey ?4 bytes ?5 expires ?6 now ?7 exempt ?8 userDefault
 // ?9 siteLimit ?10 kind ?11 账本可用 ?12 分片并发上限 ?13 declared ?14 credit_owner ?15 credit_site
-function reserveSql(fromParts: boolean): string {
-  const B = fromParts
+// pending（?16 分片号、?17 大小）：还没记下的这一片，和已记录的分片在同一条语句里合计
+function reserveSql(fromParts: boolean, pending = false): string {
+  const B = pending
+    ? `MAX(COALESCE((SELECT declared FROM usage_reservations WHERE id = ?1), 0),
+        (SELECT COALESCE(SUM(size), 0) FROM usage_parts WHERE id = ?1 AND part <> ?16)
+        + MAX(COALESCE((SELECT size FROM usage_parts WHERE id = ?1 AND part = ?16), 0), ?17))`
+    : fromParts
     ? `MAX(COALESCE((SELECT declared FROM usage_reservations WHERE id = ?1), 0), (SELECT COALESCE(SUM(size), 0) FROM usage_parts WHERE id = ?1))`
     : `?4`;
   const active = `r.expires > ?6 AND r.id <> ?1`;
@@ -471,6 +485,7 @@ export interface ReserveParams {
   creditOwner?: number;
   creditSite?: number;
   fromParts?: boolean; // 分片：按已记录分片合计（不低于声明值）
+  pending?: { part: number; size: number }; // 分片：正要记下的这一片
 }
 
 function reserveStmt(a: Acct, p: ReserveParams): any {
@@ -478,10 +493,11 @@ function reserveStmt(a: Acct, p: ReserveParams): any {
   const stage = p.kind === "stage"; // 暂存副本：只受全站上限约束
   const owner = stage ? "" : a.owner;
   const unlimited = a.cfg.allowUninitialized ? 1 : 0;
+  const extra = p.pending ? [p.pending.part, p.pending.size] : [];
   return a.db
-    .prepare(reserveSql(!!p.fromParts))
+    .prepare(reserveSql(!!p.fromParts, !!p.pending))
     .bind(p.id, owner, p.key, Math.max(0, Math.floor(p.bytes)), now + p.ttl, now, stage || a.exempt ? 1 : 0, a.cfg.userDefault,
-      a.cfg.site, p.kind, a.ready || unlimited ? 1 : 0, a.cfg.maxPending, p.declared || 0, p.creditOwner || 0, p.creditSite || 0);
+      a.cfg.site, p.kind, a.ready || unlimited ? 1 : 0, a.cfg.maxPending, p.declared || 0, p.creditOwner || 0, p.creditSite || 0, ...extra);
 }
 
 // 仅用于生成拒绝信息（非原子的诊断查询，不影响判定结果）
@@ -550,13 +566,10 @@ export function heartbeat(a: Acct, held: (Held | null)[]): () => void {
   return () => clearInterval(timer);
 }
 
+// 释放预留前一律先按 R2 现状清点目标：对象可能已经落地（比如分片已完成但记账没写进去）。
+// 清点失败则预留保留，由清理任务重试。
 export async function release(a: Acct, held: Held | null): Promise<void> {
-  if (!held) return;
-  try {
-    await a.db.batch(releaseStmts(a.db, [held]));
-  } catch (e) {
-    console.error("[usage] 释放预留失败（到期后自动失效）：", e);
-  }
+  if (held) await syncKeys(a.bucket, a.db, [held.key], [held]);
 }
 
 export function refusalResponse(r: Refusal, extra: Record<string, string> = {}): Response {
@@ -627,12 +640,14 @@ export async function guardedPut(
 export const mpId = (uploadId: string) => "mp:" + uploadId;
 
 // 预留绑定"账户 + 目标 key"：别人、或用错 key 的请求不能续期/完成/释放它
-export async function uploadBoundElsewhere(a: Acct, uploadId: string, key: string): Promise<boolean> {
+// 归属检查是鉴权：查不到就拒绝（503），不跟随配额的 fail-open。
+export async function uploadBinding(a: Acct, uploadId: string, key: string): Promise<"ok" | "elsewhere" | "error"> {
   try {
     const r: any = await a.db.prepare("SELECT owner, rkey FROM usage_reservations WHERE id = ?1").bind(mpId(uploadId)).first();
-    return !!r && (r.rkey !== key || r.owner !== a.owner);
-  } catch {
-    return false; // 记账故障：按 fail-open/closed 在后续步骤处理
+    return !!r && (r.rkey !== key || r.owner !== a.owner) ? "elsewhere" : "ok";
+  } catch (e) {
+    console.error("[usage] 分片归属检查失败，拒绝请求：", e);
+    return "error";
   }
 }
 
@@ -656,43 +671,71 @@ async function mpExpiredForGood(a: Acct, id: string): Promise<boolean> {
 
 const tooOld: Refusal = { ok: false, status: 507, body: { error: "分片上传超过最长期限，请重新上传", code: "quota_exceeded" } };
 
-// 收到一片：记下分片大小（只增不减），并原子地按合计重新申请（过期的也要重新通过检查）。
+export const MAX_PART_BYTES = 5 * 1024 ** 3; // R2 单个分片上限
+
+// 收到一片：原子地按"其它分片 + 这一片"重新申请（过期的也要重新通过检查），
+// 申请成功才记下分片大小（只增不减）。
 export async function addPart(a: Acct, uploadId: string, key: string, part: number, size: number): Promise<Reserved | Refusal> {
   const id = mpId(uploadId);
   try {
     if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
     if (await mpExpiredForGood(a, id)) return tooOld;
+    // bytes 只用于拒绝信息；判定用的合计在预留语句里现算，并行分片互相看得见
     const before: any = await a.db.prepare("SELECT COALESCE(SUM(size), 0) AS v FROM usage_parts WHERE id = ?1 AND part <> ?2").bind(id, part).first();
-    const p: ReserveParams = { id, key, bytes: (before?.v || 0) + size, kind: "mp", ttl: MULTIPART_TTL, fromParts: true };
+    const p: ReserveParams = { id, key, bytes: (before?.v || 0) + size, kind: "mp", ttl: MULTIPART_TTL, pending: { part, size } };
     const res = await a.db.batch([
-      a.db.prepare("INSERT INTO usage_parts (id, part, size) VALUES (?1, ?2, ?3) ON CONFLICT(id, part) DO UPDATE SET size = MAX(size, ?3)").bind(id, part, size),
       reserveStmt(a, p),
+      // changes() = 上一条预留语句改动的行数：申请成功才记下
+      a.db.prepare("INSERT INTO usage_parts (id, part, size) SELECT ?1, ?2, ?3 WHERE changes() > 0 ON CONFLICT(id, part) DO UPDATE SET size = MAX(size, ?3)").bind(id, part, size),
     ]);
-    if (res[1].meta?.changes === 1) return { ok: true, id };
+    if (res[0].meta?.changes === 1) return { ok: true, id };
     return await explain(a, p);
   } catch (e) {
     return degraded(a, e, "分片配额预留");
   }
 }
 
-// 完成前：按实际要合并的分片总量重新原子检查。
-export async function checkComplete(a: Acct, uploadId: string, key: string, partNumbers: number[]): Promise<Reserved | Refusal> {
+// R2 收下分片后记下它的 etag。写不进去只记日志：完成时查不到就拒绝。
+export async function tagPart(a: Acct, uploadId: string, part: number, etag: string, size: number): Promise<void> {
+  try {
+    await a.db.prepare("INSERT OR REPLACE INTO usage_part_tags (id, part, etag, size) VALUES (?1, ?2, ?3, ?4)")
+      .bind(mpId(uploadId), part, etag, size).run();
+  } catch (e) {
+    console.error("[usage] 记录分片失败，该分片需要重传：", e);
+  }
+}
+
+const unrecorded: Refusal = { ok: false, status: 409, body: { error: "有分片没有用量记录，无法核对大小，请重新上传", code: "parts_unrecorded" } };
+
+// 完成前：每个要合并的分片都必须有 (分片号, etag) 记录，按记录的大小原子复查。
+export async function checkComplete(a: Acct, uploadId: string, key: string, parts: { partNumber: number; etag: string }[]): Promise<Reserved | Refusal> {
   const id = mpId(uploadId);
+  // 读不到分片记录就无法核对大小：不论 fail-open 与否都拒绝（分片还在，可以重试）
+  let rows: any;
+  try {
+    rows = await a.db.prepare("SELECT part, etag, size FROM usage_part_tags WHERE id = ?1").bind(id).all();
+  } catch (e) {
+    console.error("[usage] 读取分片记录失败：", e);
+    return { ok: false, status: 503, body: { error: "暂时无法核对分片大小，请稍后重试", code: "accounting_unavailable" } };
+  }
   try {
     if (!a.ready) await syncKeys(a.bucket, a.db, [key]);
     if (await mpExpiredForGood(a, id)) return tooOld;
-    const rows: any = await a.db.prepare("SELECT part, size FROM usage_parts WHERE id = ?1").bind(id).all();
-    const sizes = new Map<number, number>((rows.results || []).map((r: any) => [r.part, r.size]));
-    let total = 0;
-    for (const n of new Set(partNumbers)) total += sizes.get(n) || 0;
-    // 有没记录到的分片（记账故障期间上传的）时，按全部已记录和声明值兜底
-    if (partNumbers.some((n) => !sizes.has(n))) {
-      const d: any = await a.db.prepare("SELECT MAX(bytes, declared) AS v FROM usage_reservations WHERE id = ?1").bind(id).first();
-      total = Math.max(total, d?.v || 0);
+    const sizes = new Map<string, number>((rows.results || []).map((r: any) => [r.part + "\u0000" + r.etag, r.size]));
+    const used: [number, number][] = [];
+    for (const p of parts) {
+      const size = sizes.get(p.partNumber + "\u0000" + p.etag);
+      if (size === undefined) return unrecorded;
+      used.push([p.partNumber, size]);
     }
-    // 预留不缩到已存分片之下（fromParts）；只有遇到没记录过的分片时才用兜底总量
-    const unknown = partNumbers.some((n) => !sizes.has(n));
-    return reserve(a, { id, key, bytes: total, kind: "mp", ttl: MULTIPART_TTL, fromParts: !unknown });
+    const total = used.reduce((n, [, size]) => n + size, 0);
+    // 账本里的分片合计可能缺行（记账抖动），先补齐，预留按合计算
+    await a.db
+      .prepare(`INSERT INTO usage_parts (id, part, size) SELECT ?1, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2) WHERE 1
+        ON CONFLICT(id, part) DO UPDATE SET size = MAX(size, excluded.size)`)
+      .bind(id, JSON.stringify(used))
+      .run();
+    return reserve(a, { id, key, bytes: total, kind: "mp", ttl: MULTIPART_TTL, fromParts: true });
   } catch (e) {
     return degraded(a, e, "分片完成检查");
   }
@@ -710,6 +753,7 @@ export async function abortAndRelease(a: Acct, uploadId: string, key: string): P
       try {
         await a.db.prepare("UPDATE usage_reservations SET expires = ?3 WHERE id = ?1 AND rkey = ?2").bind(held.id, key, nowSec() + MULTIPART_TTL).run();
       } catch {}
+      await syncKeys(a.bucket, a.db, [key]); // "中止失败"也可能是因为早已完成
       return false;
     }
   }
@@ -732,7 +776,6 @@ export async function sweepMultipart(bucket: any, db: any, env: any, limit = 20,
   for (const r of (res.results || []) as any[]) {
     if (await abortAndRelease(a, String(r.id).replace(/^mp:/, ""), r.rkey)) n++;
   }
-  await db.prepare("DELETE FROM usage_reservations WHERE kind = 'put' AND expires <= ?1").bind(nowSec() - 3600).run();
   return n;
 }
 
@@ -756,6 +799,10 @@ async function resyncTree(bucket: any, db: any, held: Held): Promise<void> {
 async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Promise<void> {
   try {
     await sweepMultipart(bucket, db, env, 3, SWEEP_GRACE);
+    // 过期但还在宽限期内的分片上传：可能其实已经完成只是没记上账，先清点（不释放）
+    const stale: any = await db.prepare("SELECT DISTINCT rkey FROM usage_reservations WHERE kind = 'mp' AND expires <= ?1 AND expires > ?2 LIMIT 3")
+      .bind(nowSec(), nowSec() - SWEEP_GRACE).all();
+    if (stale.results?.length) await syncKeys(bucket, db, stale.results.map((r: any) => r.rkey));
     // 崩溃的 COPY/MOVE：它的暂存预留没人续期，按预留登记的前缀清掉
     const dead: any = await db.prepare("SELECT id, rkey FROM usage_reservations WHERE kind = 'stage' AND expires <= ?1 LIMIT 2").bind(nowSec()).all();
     for (const r of (dead.results || []) as any[]) {
@@ -911,8 +958,10 @@ export async function reconcile(env: any, bucket: any, db: any, repair: boolean,
 
   if (repair) {
     if (staleStaging.length) {
-      await bucket.delete(staleStaging.slice(0, 1000));
-      out.staleStagingDeleted = Math.min(1000, staleStaging.length);
+      const removed = staleStaging.slice(0, 1000);
+      await bucket.delete(removed);
+      out.staleStagingDeleted = removed.length;
+      bad.push(...removed);
     }
     const fixed = bad.length === 0 || (await syncKeys(bucket, db, bad));
     if (fixed && out.complete) {

@@ -46,6 +46,14 @@ function wrapEnv(env: any, req: Request) {
       if (k === "BUCKET" && hook) return wrapBucket(t.BUCKET, hooks);
       if (k !== "DB") return t[k];
       if (hook === "nodb") return undefined;
+      const df = hooks.find((h) => h.startsWith("dbfail="));
+      if (df) { // fail only the D1 statements that match
+        const re = new RegExp(df.slice(7));
+        return {
+          prepare(sql: string) { if (re.test(sql)) throw new Error("injected D1 failure"); return t.DB.prepare(sql); },
+          batch(s: any) { return t.DB.batch(s); },
+        };
+      }
       if (hook === "brokenusage") {
         const bad = (sql: string) => /usage_/.test(sql);
         return {

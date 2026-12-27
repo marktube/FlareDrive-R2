@@ -3,7 +3,7 @@ import { get_auth_status, getRequestUser, checkPathPermission, isInternalPath, i
 import {
   OWNER_META, accounting, guardedPut, syncKeys, release, refusalResponse, isRefusal, isCounted, publicMeta,
   parseContentLength, capStream, onlyIfFor, mpId, reserveMultipart, addPart, checkComplete, abortAndRelease,
-  uploadBoundElsewhere, isGoneUpload,
+  uploadBinding, isGoneUpload, tagPart, MAX_PART_BYTES,
 } from "@/utils/usage";
 import { deleteUnreferencedThumbnails } from "@/utils/thumbnails";
 import { deleteSharesForKeys, rebindSharesEtag } from "@/utils/shares";
@@ -134,9 +134,8 @@ export async function onRequestPostCompleteMultipart(context) {
   const completeBody: { parts: Array<any> } = await request.json();
   const user = await getRequestUser(context);
   const acct = await accounting(context.env, bucket, user);
-  if (acct && (await uploadBoundElsewhere(acct, uploadId, path))) {
-    return new Response("分片上传与账户或目标不符", { status: 403 });
-  }
+  const denied = acct && (await checkBinding(acct, uploadId, path));
+  if (denied) return denied;
 
   // F3：分片完成没有条件写入（R2 的 complete 不支持 onlyIf）。客户端发
   // If-None-Match: * 时，先查目标是否已存在；已存在则中止分片上传并返回
@@ -158,10 +157,14 @@ export async function onRequestPostCompleteMultipart(context) {
 
   // 配额：完成前按实际要合并的分片总量重新原子检查（预留可能已过期、空间已让给别人）
   if (acct && isCounted(path)) {
-    const numbers = (completeBody.parts || []).map((p: any) => Number(p?.partNumber));
-    const c = await checkComplete(acct, uploadId, path, numbers);
+    // 归一化后原样交给 R2，保证核对的和合并的是同一份清单
+    const list = Array.isArray(completeBody.parts) ? completeBody.parts : [];
+    const parts = list.map((p: any) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag) }));
+    if (new Set(parts.map((p) => p.partNumber)).size !== parts.length) return new Response("分片清单里有重复的 partNumber", { status: 400 });
+    completeBody.parts = parts;
+    const c = await checkComplete(acct, uploadId, path, parts);
     if (isRefusal(c)) {
-      if (c.status === 507) await abortAndRelease(acct, uploadId, path);
+      if (c.status === 507 || c.status === 409) await abortAndRelease(acct, uploadId, path);
       return refusalResponse(c);
     }
   }
@@ -279,6 +282,13 @@ export async function onRequestPost(context) {
   return new Response("Method not allowed", { status: 405 });
 }
 
+async function checkBinding(acct: any, uploadId: string, path: string): Promise<Response | null> {
+  const b = await uploadBinding(acct, uploadId, path);
+  if (b === "elsewhere") return new Response("分片上传与账户或目标不符", { status: 403 });
+  if (b === "error") return new Response("暂时无法核对分片上传归属，请稍后重试", { status: 503 });
+  return null;
+}
+
 export async function onRequestPutMultipart(context) {
   const [bucket, path] = parseBucketPath(context);
   if (!bucket) return notFound();
@@ -299,7 +309,9 @@ export async function onRequestPutMultipart(context) {
   const acct = await accounting(context.env, bucket, user);
   if (acct && isCounted(path)) {
     if (length === null) return new Response("需要 Content-Length", { status: 411 });
-    if (await uploadBoundElsewhere(acct, uploadId, path)) return new Response("分片上传与账户或目标不符", { status: 403 });
+    const denied = await checkBinding(acct, uploadId, path);
+    if (denied) return denied;
+    if (length > MAX_PART_BYTES) return new Response("分片超过 5 GiB 上限", { status: 413 });
     const g = await addPart(acct, uploadId, path, partNumber, length);
     if (isRefusal(g)) {
       if (g.status === 507) await abortAndRelease(acct, uploadId, path);
@@ -315,6 +327,7 @@ export async function onRequestPutMultipart(context) {
     if (acct && isGoneUpload(e)) await release(acct, { id: mpId(uploadId), key: path });
     throw e;
   }
+  if (acct && isCounted(path)) await tagPart(acct, uploadId, partNumber, uploadedPart.etag, length);
 
   return new Response(null, {
     headers: {
@@ -516,7 +529,8 @@ export async function onRequestDelete(context) {
     const au = await getRequestUser(context);
     const aa = await accounting(context.env, bucket, au);
     if (aa) {
-      if (await uploadBoundElsewhere(aa, abortId, path)) return new Response("分片上传与账户或目标不符", { status: 403 });
+      const denied = await checkBinding(aa, abortId, path);
+      if (denied) return denied;
       if (!(await abortAndRelease(aa, abortId, path))) return new Response("中止失败，请稍后重试", { status: 503 });
     } else {
       try {
