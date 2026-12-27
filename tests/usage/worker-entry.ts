@@ -7,13 +7,19 @@ import * as children from "@/functions/api/children/[[path]]";
 import * as d1auth from "@/utils/d1auth";
 
 // fault injection for R2: failput=<key>; putdelay=<ms>; deldelay=<ms>; abortfail
+let atBarrier = 0; // putbarrier=N: hold puts until N of them are waiting
 const ops = { list: 0, head: 0 }; // R2 operations seen while a hook (e.g. "count") is set
 function wrapBucket(b: any, hooks: string[]) {
   const val = (n: string) => hooks.find((h) => h.startsWith(n + "="))?.slice(n.length + 1);
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   return {
     head: (...a: any[]) => { ops.head++; return b.head(...a); }, get: (...a: any[]) => b.get(...a),
-    list: (...a: any[]) => { ops.list++; return b.list(...a); },
+    list: async (...a: any[]) => {
+      ops.list++;
+      const page = await b.list(...a);
+      if (val("listdelay")) await sleep(Number(val("listdelay"))); // the page is already stale when it arrives
+      return page;
+    },
     createMultipartUpload: (...a: any[]) => b.createMultipartUpload(...a),
     resumeMultipartUpload: (k: string, id: string) => {
       const mp = b.resumeMultipartUpload(k, id);
@@ -24,6 +30,12 @@ function wrapBucket(b: any, hooks: string[]) {
     },
     put: async (k: string, v: any, o?: any) => {
       if (val("failput") === k) throw new Error("injected put failure");
+      if (val("latefail") === k) { await sleep(1500); throw new Error("injected late put failure"); }
+      if (val("putbarrier")) {
+        const n = Number(val("putbarrier"));
+        atBarrier++;
+        for (let i = 0; i < 500 && atBarrier % n !== 0; i++) await sleep(20);
+      }
       if (val("putdelay")) await sleep(Number(val("putdelay")));
       return b.put(k, v, o);
     },

@@ -112,7 +112,7 @@ await group("D5 resumable paged backfill", Q(8 * MB, 100 * MB, { QUOTA_BACKFILL_
   check("backfill completes across requests with exact totals", u.initialized === true && u.me.bytes === 5 * MB + 10, JSON.stringify(u.me));
   check("quota then enforced", (await t.put("docs/new.bin", 4 * MB)).status === 507);
 });
-await group("D5 bucket beyond 20k objects", Q(20_500, 100 * MB), async (t) => {
+if (!process.env.TEST_SMALL) await group("D5 bucket beyond 20k objects", Q(20_500, 100 * MB), async (t) => {
   for (let i = 0; i < 20_100; i += 300) await Promise.all(Array.from({ length: Math.min(300, 20_100 - i) }, (_, j) => t.bucket.put(`docs/n${String(i + j).padStart(6, "0")}`, "x", { customMetadata: { "fd-owner": "alice" } })));
   let st = [];
   for (let i = 0; i < 60; i++) { const r = await t.put("docs/big.bin", 1000); st.push(r.status); if (r.status !== 503) break; }
@@ -202,7 +202,8 @@ await group("D9 aborted directory COPY is accounted", Q(20 * MB, 100 * MB), asyn
   check("no reservation left", (await t.activeRes()).length === 0);
 });
 
-const slow = { "x-test-hook": "putdelay=300" };
+// both requests have looked at the destination before either writes, however loaded the machine is
+const slow = { "x-test-hook": "putbarrier=2" };
 await group("D10 concurrent create", Q(20 * MB, 100 * MB), async (t) => {
   const [a, b] = await Promise.all([t.put("docs/n.bin", 10, "alice", slow), t.put("docs/n.bin", 2 * MB, "alice", slow)]);
   check("web: exactly one of two creates wins, loser 412", [a.status, b.status].sort().join() === "200,412", `${a.status},${b.status}`);

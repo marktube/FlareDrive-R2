@@ -95,6 +95,7 @@ rm admin.sql        # 里面有密码哈希，用完删掉
 | `QUOTA_BACKFILL_PAGES` / `QUOTA_BACKFILL_PAGE_SIZE` | 变量 | 否 | 回填时每个请求最多读几页（默认 `5`）、每页最多几个对象（默认 `1000`；带元数据时 R2 实际返回的页可能小得多） |
 | `QUOTA_STAGING_MAX_AGE` | 变量 | 否 | 遗留的 WebDAV 暂存对象超过多少秒后被清理，默认 `86400` |
 | `QUOTA_HEARTBEAT_SECONDS` | 变量 | 否 | 上传中的额度预留多久续期一次，默认 `60`，一般不需要改 |
+| `QUOTA_RESYNC_KEYS` | 变量 | 否 | 清点中途死掉的请求时，每个写请求最多处理的对象数，默认 `200`；没清完的下次接着做 |
 | `DAV_MAX_COPY_FILES` | 变量 | 否 | WebDAV 目录 `COPY` / `MOVE` 一次最多处理的文件数，默认 `150`（每个文件约 6 次 R2 调用，Workers 免费版单个请求上限 1000 次）；超出返回 507。付费版可调大 |
 | `QRCODE_API` | 变量 | 否 | 二维码生成接口，用于桌面端分享，例如 `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=` |
 | `用户名:密码` | 变量 | 否 | 旧版环境变量账户，见下文 |

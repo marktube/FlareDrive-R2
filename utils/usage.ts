@@ -133,6 +133,7 @@ export interface QuotaConfig {
   // 以下为运维/测试调节项
   backfillPages: number;
   backfillPageSize: number;
+  resyncKeys: number;
   stagingMaxAge: number;
   heartbeat: number;
 }
@@ -150,6 +151,7 @@ export function quotaConfig(env: any): QuotaConfig {
     maxPending: intEnv(env?.QUOTA_MAX_PENDING_UPLOADS, MAX_PENDING_UPLOADS, 1),
     backfillPages: intEnv(env?.QUOTA_BACKFILL_PAGES, 5, 1),
     backfillPageSize: Math.min(1000, intEnv(env?.QUOTA_BACKFILL_PAGE_SIZE, 1000, 1)),
+    resyncKeys: intEnv(env?.QUOTA_RESYNC_KEYS, 200, 1),
     stagingMaxAge: intEnv(env?.QUOTA_STAGING_MAX_AGE, 24 * 3600, 0),
     heartbeat: intEnv(env?.QUOTA_HEARTBEAT_SECONDS, 60, 1),
   };
@@ -339,9 +341,10 @@ async function metaGet(db: any, k: string): Promise<string | null> {
   return r ? r.v : null;
 }
 
-async function insertMissing(db: any, rows: Row[], extra: any[]): Promise<void> {
+async function insertMissing(db: any, rows: Row[], extra: any[], first: any[] = []): Promise<void> {
   const json = JSON.stringify(rows.filter((r) => isCounted(r.k)));
   await db.batch([
+    ...first,
     db.prepare(INSERT_ROWS).bind(json, 2), // 2 = 本次新插入、尚未计数
     ...contrib(db, "present = 2", 1, []),
     db.prepare("UPDATE usage_objects SET present = 1 WHERE present = 2"),
@@ -349,30 +352,45 @@ async function insertMissing(db: any, rows: Row[], extra: any[]): Promise<void> 
   ]);
 }
 
+// 回填租约 "<时间戳>:<持有者>"。超过 60 秒没续期可被别人接手。
+const LEASE_SECONDS = 60;
+
+// 事务守卫：不再持有租约、或账本已经就绪时，让整个 batch 失败回滚（v 是 NOT NULL）。
+const leaseGuard = (db: any, token: string) =>
+  db.prepare(`INSERT INTO usage_meta (k, v) SELECT 'backfill_guard', NULL
+    WHERE NOT EXISTS (SELECT 1 FROM usage_meta WHERE k = 'backfill_lease' AND v = ?1)
+       OR EXISTS (SELECT 1 FROM usage_meta WHERE k = 'ledger_ready')`).bind(token);
+
 // 返回账本是否可用。每个请求最多推进 backfillPages 页。
 export async function ensureLedger(env: any, bucket: any, db: any): Promise<boolean> {
   if (readyMemo.has(db)) return true;
   try {
     await ensureUsageTables(db);
     const cfg = quotaConfig(env);
+    const holder = crypto.randomUUID();
+    let token = "";
     for (let wait = 0; ; wait++) {
       if ((await metaGet(db, "ledger_ready")) === "1") { readyMemo.add(db); return true; }
       const now = nowSec();
+      token = `${now}:${holder}`;
       const lease = await db
         .prepare(`INSERT INTO usage_meta (k, v) VALUES ('backfill_lease', ?1)
-          ON CONFLICT(k) DO UPDATE SET v = ?1 WHERE CAST(v AS INTEGER) < ?1 - 60`)
-        .bind(String(now))
+          ON CONFLICT(k) DO UPDATE SET v = ?1 WHERE CAST(v AS INTEGER) < ?2`)
+        .bind(token, now - LEASE_SECONDS)
         .run();
       if (lease.meta?.changes === 1) break;
       if (wait >= 30) return false; // 别的请求在回填：最多等约 3 秒
       await new Promise((r) => setTimeout(r, 100));
     }
     try {
+      // 拿到租约后再看一次：别人可能刚在我们两步之间回填完
+      if ((await metaGet(db, "ledger_ready")) === "1") { readyMemo.add(db); return true; }
       let cursor = (await metaGet(db, "backfill_cursor")) || undefined;
       for (let page = 0; page < cfg.backfillPages; page++) {
         const list: any = await bucket.list({ cursor, limit: cfg.backfillPageSize, include: ["customMetadata"] });
         const rows = (list.objects || []).map((o: any) => rowOf(o.key, o));
         const done = !list.truncated;
+        const renewed = `${nowSec()}:${holder}`;
         const extra = done
           ? [
               db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('ledger_ready', '1')"),
@@ -381,13 +399,18 @@ export async function ensureLedger(env: any, bucket: any, db: any): Promise<bool
               db.prepare("DELETE FROM usage_objects WHERE present = 0"),
             ]
           : [db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES ('backfill_cursor', ?1)").bind(list.cursor)];
-        await insertMissing(db, rows, extra);
+        // 守卫、续期、写行、推进游标在同一个事务里：丢了租约就什么都不写
+        await insertMissing(db, rows, extra, [
+          leaseGuard(db, token),
+          db.prepare("UPDATE usage_meta SET v = ?1 WHERE k = 'backfill_lease'").bind(renewed),
+        ]);
+        token = renewed;
         if (done) { readyMemo.add(db); return true; }
         cursor = list.cursor;
       }
       return false;
     } finally {
-      await db.prepare("DELETE FROM usage_meta WHERE k = 'backfill_lease'").run();
+      await db.prepare("DELETE FROM usage_meta WHERE k = 'backfill_lease' AND v = ?1").bind(token).run();
     }
   } catch (e) {
     console.error("[usage] 回填失败：", e);
@@ -476,7 +499,7 @@ function reserveSql(fromParts: boolean, pending = false): string {
     SELECT ?1, ?2, ?3, ?10, ${B}, ?14, ?15, ?13, ?6, ?5
     WHERE ${fits(" AND r.owner = ?2", " AND o.owner = ?2", "credit_owner", "?14", "scope = 'owner' AND k = ?2", userLimit)}
       AND ${fits("", "", "credit_site", "?15", "scope = 'site' AND k = ''", "?9")}
-      AND (?10 <> 'mp' OR EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1)
+      AND (?10 <> 'mp' OR EXISTS (SELECT 1 FROM usage_reservations WHERE id = ?1 AND expires > ?6)
            OR (SELECT COUNT(*) FROM usage_reservations r WHERE r.owner = ?2 AND r.kind = 'mp' AND ${active}) < ?12)
       AND (?10 <> 'move' OR NOT EXISTS (SELECT 1 FROM usage_reservations r WHERE r.kind = 'move' AND ${active}
            AND (r.rkey = ?3 OR substr(?3, 1, length(r.rkey) + 1) = r.rkey || '/' OR substr(r.rkey, 1, length(?3) + 1) = ?3 || '/')))
@@ -710,10 +733,15 @@ export async function addPart(a: Acct, uploadId: string, key: string, part: numb
 }
 
 // R2 收下分片后记下它的 etag。写不进去只记日志：完成时查不到就拒绝。
+const TAGS_PER_PART = 4;
 export async function tagPart(a: Acct, uploadId: string, part: number, etag: string, size: number): Promise<void> {
   try {
-    await a.db.prepare("INSERT OR REPLACE INTO usage_part_tags (id, part, etag, size) VALUES (?1, ?2, ?3, ?4)")
-      .bind(mpId(uploadId), part, etag, size).run();
+    await a.db.batch([
+      a.db.prepare("INSERT OR REPLACE INTO usage_part_tags (id, part, etag, size) VALUES (?1, ?2, ?3, ?4)").bind(mpId(uploadId), part, etag, size),
+      // 被重传顶掉的旧 etag 没用了；多留几个是因为并发重传时记账顺序可能和 R2 不一致
+      a.db.prepare(`DELETE FROM usage_part_tags WHERE id = ?1 AND part = ?2 AND rowid NOT IN
+        (SELECT rowid FROM usage_part_tags WHERE id = ?1 AND part = ?2 ORDER BY rowid DESC LIMIT ?3)`).bind(mpId(uploadId), part, TAGS_PER_PART),
+    ]);
   } catch (e) {
     console.error("[usage] 记录分片失败，该分片需要重传：", e);
   }
@@ -795,19 +823,30 @@ export async function sweepMultipart(bucket: any, db: any, env: any, limit = 20,
 
 const stagingScanAt = new WeakMap<object, number>();
 
-// held.key 本身以及它下面的所有对象（R2 现有的 + 账本里记着的）
-async function resyncTree(bucket: any, db: any, held: Held): Promise<void> {
-  const keys = [held.key];
-  let cursor: string | undefined;
-  for (let page = 0; page < SCAN_PAGES_PER_CALL; page++) {
-    const list: any = await bucket.list({ prefix: held.key + "/", cursor });
-    for (const o of list.objects) keys.push(o.key);
-    if (!list.truncated) break;
-    cursor = list.cursor;
+// 清点 held.key 本身以及它下面的对象（R2 现有的 + 账本里记着的），最多 limit 个 key。
+// 没清完就把位置记下、登记保留，下个写请求接着做；清完才撤销登记。返回用掉的 key 数。
+async function resyncTree(bucket: any, db: any, held: Held, limit: number): Promise<number> {
+  const mark = "resync:" + held.id;
+  const after = (await metaGet(db, mark)) || "";
+  const prefix = held.key + "/";
+  const list: any = await bucket.list({ prefix, startAfter: after || undefined, limit });
+  const inR2: string[] = list.objects.map((o: any) => o.key);
+  const res: any = await db.prepare("SELECT key FROM usage_objects WHERE key > ?1 AND key >= ?2 || '/' AND key < ?2 || '0' ORDER BY key LIMIT ?3")
+    .bind(after, held.key, limit).all();
+  const inLedger: string[] = (res.results || []).map((r: any) => r.key);
+  // 两边各是一页：只处理到较早的页尾为止，页尾之后的留到下次
+  const ends: string[] = [];
+  if (list.truncated && inR2.length) ends.push(inR2[inR2.length - 1]);
+  if (inLedger.length === limit) ends.push(inLedger[inLedger.length - 1]);
+  const end = ends.sort(keyCmp)[0];
+  const keys = [...new Set([...inR2, ...inLedger])].filter((k) => end === undefined || keyCmp(k, end) <= 0);
+  if (!after) keys.push(held.key);
+  if (end === undefined) {
+    if (await syncKeys(bucket, db, keys, [held])) await db.prepare("DELETE FROM usage_meta WHERE k = ?1").bind(mark).run();
+  } else if (await syncKeys(bucket, db, keys)) {
+    await db.prepare("INSERT OR REPLACE INTO usage_meta (k, v) VALUES (?1, ?2)").bind(mark, end).run();
   }
-  const known: any = await db.prepare("SELECT key FROM usage_objects WHERE key >= ?1 || '/' AND key < ?1 || '0'").bind(held.key).all();
-  for (const r of (known.results || []) as any[]) keys.push(r.key);
-  await syncKeys(bucket, db, keys, [held]);
+  return keys.length;
 }
 
 async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Promise<void> {
@@ -827,7 +866,11 @@ async function maintenance(env: any, bucket: any, db: any, cfg: QuotaConfig): Pr
     }
     // 中途死掉的写入 / COPY / MOVE：按登记的路径重新清点 R2，清点成功才撤销登记
     const lapsed: any = await db.prepare("SELECT id, rkey FROM usage_reservations WHERE kind IN ('put', 'move', 'journal') AND expires <= ?1 LIMIT 5").bind(nowSec()).all();
-    for (const r of (lapsed.results || []) as any[]) await resyncTree(bucket, db, { id: r.id, key: r.rkey });
+    let budget = cfg.resyncKeys; // 一个请求里所有清点合计的上限
+    for (const r of (lapsed.results || []) as any[]) {
+      if (budget <= 0) break;
+      budget -= await resyncTree(bucket, db, { id: r.id, key: r.rkey }, budget);
+    }
     // 没有登记的陈旧暂存对象（老版本遗留）：每个 isolate 最多 10 分钟查一次
     if ((stagingScanAt.get(db) || 0) < nowSec() - 600) {
       stagingScanAt.set(db, nowSec());

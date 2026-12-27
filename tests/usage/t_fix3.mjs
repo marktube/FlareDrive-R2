@@ -64,9 +64,9 @@ async function cost(method, unrelated) {
   return n;
 }
 for (const m of ["COPY", "MOVE"]) {
-  const small = await cost(m, 200), big = await cost(m, 4000);
+  const small = await cost(m, 200), big = await cost(m, process.env.TEST_SMALL ? 1000 : 4000);
   G = `C2 ${m}`;
-  check("the cost does not grow with the bucket", big <= small + 2, `200 keys: ${small}, 4000 keys: ${big}`);
+  check("the cost does not grow with the bucket", big <= small + 2, `200 keys: ${small}, more keys: ${big}`);
 }
 
 await group("C2 ledger stays exact across mixed key layouts", Q(50 * MB), async (t) => {

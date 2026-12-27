@@ -30,7 +30,7 @@ import { deleteSharesForKeys } from "@/utils/shares";
 import { encodeKeyForUrl } from "@/utils/signing";
 import { isAppleJunkKey } from "@/utils/apple-junk";
 import {
-  OWNER_META, STAGING_PREFIX, Held, accounting, guardedPut, syncKeys, reserve, release, heartbeat, isRefusal,
+  OWNER_META, STAGING_PREFIX, Held, accounting, guardedPut, syncKeys, reserve, confirm, release, heartbeat, isRefusal,
   parseContentLength, capStream, onlyIfFor, isCounted,
 } from "@/utils/usage";
 
@@ -131,7 +131,8 @@ async function copyObject(
   to: string,
   stampOwner: string | null,
   onlyIf?: Record<string, string>,
-  expect?: { etag: string; size: number }
+  expect?: { etag: string; size: number },
+  record?: Map<string, string> // 记下写出的版本，回滚时只删还是这个版本的
 ): Promise<"ok" | "missing" | "conflict" | "changed"> {
   const source = await bucket.get(from);
   if (!source) return "missing";
@@ -144,6 +145,7 @@ async function copyObject(
     customMetadata: stampOwner === null ? source.customMetadata : { ...(source.customMetadata || {}), [OWNER_META]: stampOwner },
     onlyIf,
   });
+  if (written) record?.set(to, written.etag);
   return written ? "ok" : "conflict";
 }
 
@@ -501,6 +503,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
   //     上限预留（不算账户配额，所以配额将满的账户仍能改名）。
   const acct = await accounting(env, bucket, user);
   const held: Held[] = [];
+  const claims: Parameters<typeof reserve>[1][] = [];
   if (acct) {
     const copied = srcObjects.filter((o) => !(isDir && isAppleJunkKey(o.key)));
     const total = copied.reduce((n, o) => n + o.size, 0);
@@ -514,7 +517,7 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     const claim = async (p: Parameters<typeof reserve>[1]) => {
       const r = await reserve(acct, p);
       if (isRefusal(r)) return r;
-      if ((r as any).id) held.push({ id: p.id, key: p.key });
+      if ((r as any).id) { held.push({ id: p.id, key: p.key }); claims.push(p); }
       return null;
     };
     let refused = null;
@@ -577,13 +580,27 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
     // 覆盖掉的旧文件无法恢复成旧内容，留着比删掉好。
     if (!committedAll) {
       try {
-        await deleteKeys(bucket, committed.filter((k) => !oldByKey.has(k)));
+        // 只删仍是本次写出的那一版：别人后写的同名文件不能动
+        const mine: string[] = [];
+        for (const k of committed.filter((k) => !oldByKey.has(k))) {
+          if ((await bucket.head(k))?.etag === written.get(k)) mine.push(k);
+        }
+        await deleteKeys(bucket, mine);
       } catch {}
     }
     await settle();
     return text(status, msg);
   };
   const lost = (msg: string) => abort("目标在复制期间被其他请求修改，" + msg, 412);
+  // 提交前复查：预留过期了（超过心跳的绝对期限）就得重新申请，放不下则不提交
+  const lapsed = async (): Promise<Response | null> => {
+    for (const p of acct ? claims : []) {
+      const c = await confirm(acct, p);
+      if (isRefusal(c)) return abort(c.body.error, c.status);
+    }
+    return null;
+  };
+  const written = new Map<string, string>(); // 本次提交到最终位置的版本
   const conditionFor = (key: string) => onlyIfFor(oldByKey.get(key) || null);
   try {
     if (!isDir) {
@@ -595,14 +612,18 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         if ((await copyObject(bucket, path, tmp, stamp, undefined, versions.get(path))) !== "ok") return await abort("源在复制期间被修改，目标未改动", 412);
         staged.push(tmp);
         allStaged.push(tmp);
-        const r = await copyObject(bucket, tmp, to, stamp, conditionFor(to));
+        const no = await lapsed();
+        if (no) return no;
+        const r = await copyObject(bucket, tmp, to, stamp, conditionFor(to), undefined, written);
         if (r === "conflict") return await lost("目标未改动");
         if (r !== "ok") return await abort("复制失败，目标未改动");
         committed.push(to);
         await bucket.delete(tmp);
         staged.splice(staged.indexOf(tmp), 1);
       } else {
-        const r = await copyObject(bucket, path, to, stamp, conditionFor(to), versions.get(path));
+        const no = await lapsed();
+        if (no) return no;
+        const r = await copyObject(bucket, path, to, stamp, conditionFor(to), versions.get(path), written);
         if (r === "changed") return await abort("源在复制期间被修改，目标未改动", 412);
         if (r === "conflict") return await lost("目标未改动");
         if (r !== "ok") return await abort("复制失败，目标未改动");
@@ -632,9 +653,11 @@ async function copyOrMove(context, bucket, user: UserInfo, path: string, wantDir
         allStaged.push(stagePrefix + FOLDER_MARKER);
       }
       // 阶段二：逐个提交到最终位置（提交完成后删除暂存副本）
+      const no = await lapsed();
+      if (no) return no;
       for (const stagedKey of [...staged]) {
         const target = dstPrefix + stagedKey.slice(stagePrefix.length);
-        const r = await copyObject(bucket, stagedKey, target, stamp, conditionFor(target));
+        const r = await copyObject(bucket, stagedKey, target, stamp, conditionFor(target), undefined, written);
         if (r !== "ok") {
           const msg = dstExisted ? "复制失败，目标可能已被部分更新" : "复制失败，操作已取消";
           return r === "conflict" ? await lost(msg) : await abort(msg);
